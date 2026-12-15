@@ -448,6 +448,48 @@ int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
     return 0;
 }
 
+/* Whether the initiation at buf checks out against this hub's key (always,
+ * when there is no key to check with), and its MAC1 as the transform below
+ * writes it once the type is put back: that is what the c2s thread sees of an
+ * initiation it has accepted, so a copy of it is told by the same 16 bytes. */
+static int init_mac1_ok(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *buf, uint8_t mac1[16]) {
+    uint8_t plain[WG_INIT_SIZE];
+    const uint8_t *msg = buf + pr->s1;
+    if (pr->hp_on) {
+        memcpy(plain, msg, WG_INIT_SIZE);
+        chacha20_xor(cfg->hp_key, buf, plain, WG_INIT_SIZE);
+        msg = plain;
+    }
+    if (!cfg->mac1key_in) {
+        memcpy(mac1, msg + 116, 16);
+        return 1;
+    }
+    uint8_t mac[16];
+    blake2s_128mac(cfg->mac1key_in, msg, 116, mac);
+    if (memcmp(mac, msg + 116, 16) != 0) return 0;
+    uint8_t std[116];
+    memcpy(std, msg, sizeof(std));
+    write32_le(std, WG_HANDSHAKE_INIT);
+    blake2s_128mac(cfg->mac1key_in, std, sizeof(std), mac1);
+    return 1;
+}
+
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks) {
+    if (!cfg->mac1key_in || n < 4) return 0;
+    if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;
+    uint32_t type_mask = 0;
+    awg_hp_ks_t local;
+    if (pr->hp_on) {
+        if (n < AWG_HP_MIN_PADDING) return 0;
+        if (!ks) { local.valid = 0; ks = &local; }
+        type_mask = read32_le(hp_recv_ks(cfg, pkt, ks));
+    }
+    return hrange_contains(&pr->h2, read32_le(pkt + pr->s2) ^ type_mask) &&
+           rt_mac1_proves(cfg, pr, pkt, pr->s2, WG_RESP_SIZE, 60);
+}
+
 /* Sizes and ranges as transform_inbound_profile() reads them, but nothing is
  * written and nothing is passed on: this only answers what the datagram could
  * be. An initiation counts when its MAC1 verifies — the receiver's own test
@@ -474,9 +516,8 @@ void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
 #define PROBE_FIELD(off, j) (read32_le(buf + (off) + (j)) ^ (kstream ? read32_le(kstream + (j)) : 0))
 
     if ((n == pr->init_total || (pr->rt && n > pr->init_total)) &&
-        hrange_contains(&pr->h1, read32_le(buf + pr->s1) ^ type_mask) &&
-        (!cfg->mac1key_in || rt_mac1_proves(cfg, pr, buf, pr->s1, WG_INIT_SIZE, 116)))
-        out->init = 1;
+        hrange_contains(&pr->h1, read32_le(buf + pr->s1) ^ type_mask))
+        out->init = init_mac1_ok(cfg, pr, buf, out->mac1);
 
     if (n >= pr->s4 + WG_TRANSPORT_MIN &&
         hrange_contains(&pr->h4, read32_le(buf + pr->s4) ^ type_mask))

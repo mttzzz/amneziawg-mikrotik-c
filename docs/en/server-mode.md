@@ -200,7 +200,7 @@ By its **source**, address and port:
 
 1. A source with a live session in the proxy's table is a client. Everything it sends is handled as without the fallback: a re-handshake's decoys (`I1`--`I5`) and junk from a known address are dropped, as before.
 2. Any other source is a client only while it speaks AmneziaWG:
-   - a **handshake initiation**: the right size and type, and its MAC1 verifies against `AWG_SERVER_PUB` (with wide `H` ranges and trailers a stranger's datagram passes size and type by chance, MAC1 it cannot). It becomes a client;
+   - a **handshake initiation**: the right size and type, its MAC1 verifies against `AWG_SERVER_PUB` (with wide `H` ranges and trailers a stranger's datagram passes size and type by chance, MAC1 it cannot), and it is **not a copy of one the proxy already accepted**. The proxy remembers the MAC1 of the last 4096 initiations accepted (each real one has a MAC1 of its own: a fresh ephemeral key and timestamp), whatever address they came from. Whoever sends the same bytes again from a new address, a DPI box that captured them, say, is a stranger: its datagram goes to the site, nothing is recorded, no session is aimed at it. Without this a replay made its sender a client, and the site that had answered it a moment before went silent for it, which tells a hub from a website. (WireGuard drops a replay by its timestamp anyway.) A genuine one becomes a client;
    - a **packet that names a live session** by the receiver index it carries (transport, and the response or cookie reply to a handshake our WireGuard started), once the header protection is off. That is a client that moved, a phone that changed networks or a NAT that rebound: it speaks before it handshakes, and its session follows it to the new address, as it does without the fallback since 1.4.4. It never reaches the site.
 3. Everything else goes to the fallback.
 
@@ -208,30 +208,40 @@ A datagram is only read before the decision, never changed: whatever goes to the
 
 ### What the site sees
 
-- **One UDP socket per source**, connected to `AWG_FALLBACK`; whatever the site sends on it goes back to that source from the listening socket (the same local port). The site sees the proxy's address and a port of its own for every client, not the client's address.
-- **`AWG_FALLBACK_MAX`** (default 256) bounds the sources served at once, and with them the sockets and the memory. A newer source takes the place of the one quiet for longest. **`AWG_FALLBACK_IDLE`** (default 60 s) closes a flow after that long without a datagram in either direction.
-- A flood of random datagrams from thousands of sources costs one copy per datagram in the tunnel's receive thread; the flows live in a thread of their own, and a full queue drops the newest strangers, never a client.
-- Datagrams longer than 1500 bytes are not relayed. Each flow asks for a 1 MiB receive buffer (the kernel clamps it to `net.core.rmem_max` without `CAP_NET_ADMIN`; behind a high-rate chain raise it).
+- **One UDP socket per source**, connected to `AWG_FALLBACK`; whatever the site sends on it goes back to that source from the listening socket (the same local port).
+- **A site on 127.0.0.0/8** (`AWG_FALLBACK=127.0.0.1:443`) sees **an address of its own for each source IP**: the flow's socket is bound, before it connects, to `127.x.y.z` out of a keyed hash of the source's IP (the key is drawn at start and stays in the process). What a QUIC server keeps per client address -- address-validation tokens, rate limits, logs -- is kept per source again, and a token one source earned is no good for another. Without it every stranger is the proxy's one address, and a single token from a real handshake would lift the server's 3-times amplification limit for a spoofed victim's address.
+- **Any other site** (a neighbouring container, `172.17.0.3:443`) cannot tell the sources apart, so the proxy keeps the rule itself, as RFC 9000 (8.1) states it for a server: until a source has spoken again after the first answer went to it, it is passed no more than **3 times what it sent**, and the rest is dropped (the journal counts it). A real QUIC client acknowledges the first flight and is not held up; a spoofed source never does. This is weaker than an address per source: a spoofer that sends twice lifts the limit.
+- **`AWG_FALLBACK_MAX`** (default 256) bounds the sources served at once, and with them the sockets and the memory. It is also lowered to a quarter of the host's ephemeral UDP ports (`net.ipv4.ip_local_port_range`: 28232 by default, so 7058), because a flow is a socket on one of them, and DNS lookups, the WireGuard leg's reconnects and every other process on the host draw from the same range; the log says when it was lowered.
+- **Who makes room when the table is full:** a flow that is handing over first, then the flow on **probation** quiet for longest, and only when there is none a **protected** one. A flow starts on probation and is protected once its source sends again at least a second after the flow opened (at most three quarters of the table can be). A spoofed flood never gets there, its sources send once; a client that keeps a connection up always does. About eleven spoofed sources a second are enough to empty a plain LRU of 256 flows between two 25 s keepalives of an idle client of a chain, and cannot reach a protected flow.
+- **New flows are metered:** a burst of a quarter of the table (at least 16), then 300 a second. A flood of random sources past that is refused: nothing is opened, nobody is pushed out, the journal counts it. **`AWG_FALLBACK_IDLE`** (default 60 s) closes a flow after that long without a datagram in either direction.
+- The thread that carries the flows runs at **nice 10** and, where the tunnel's threads are pinned to cores (`AWG_CPU_*`, `AWG_TX_*`), off those cores. A flood of random datagrams from thousands of sources costs the tunnel's receive thread one copy per datagram (a full queue drops the newest strangers, never a client); the rest happens at a low priority.
+- Datagrams longer than 1500 bytes are not relayed, and neither are the site's answers longer than 2048 bytes. Each flow asks for a 1 MiB receive buffer (the kernel clamps it to `net.core.rmem_max` without `CAP_NET_ADMIN`; behind a high-rate chain raise it).
 - The fallback costs about 1 MB of memory (the queue between the threads) and a few hundred bytes per flow.
-- A QUIC server answers a spoofed source like any source. Its own amplification limit (three times before the address is verified) applies; the proxy adds nothing.
 - After a restart the proxy's table is empty: a client that has not handshaked yet is a stranger until it does (its transport packets go to the site, and its replies cannot be routed either way). WireGuard starts the handshake itself within about 15 seconds of silence, and without the fallback the tunnel is down for as long.
 
 ### A client's first datagrams
 
 A client sends its decoys and junk before every handshake. From a **known** address they are dropped, as before. From a **new** address (first start, a new NAT port) they reach the site, and a real QUIC server answers a Chrome-like `I1`/`I2`. Then the handshake initiation arrives, and the source becomes a client: its flow takes nothing more, but the site's answers to what already went still pass for a second. Behind Caddy, a Chrome snapshot of two 1250-byte Initials and three junk packets drew 8 datagrams, 6.3 KB; the journal says so for every such source (below). The client's proxy drops those answers as junk.
 
+### A client the hub turned away
+
+A client whose initiation the hub does not accept (another profile or key, a DPI box that drops it) keeps sending its decoys and its initiations, and the site answers the decoys: a Chrome snapshot draws 8 datagrams, 6.3 KB. For the client those are not answers. In normal mode its watchdogs (the reconnect after `AWG_TIMEOUT`, the port hop of a multi-port `AWG_REMOTE`, the next stage of an `AWG_FB_*` chain) count a datagram from the remote as proof of life only when it **parses as AmneziaWG**, and while a handshake initiation is unanswered only a **handshake response** counts, its MAC1 checked when `AWG_CLIENT_PUB` is set. With wide `H` ranges some of what a site says parses as a transport packet; as a response none of it does. This is how the client behaves whether or not the hub has a fallback, so a client turned away goes on to the next profile, the next port or a reconnect on the same clock as one that hears nothing at all.
+
 ### Journal (`info`)
 
 ```
 INFO: fallback: strangers go to 127.0.0.1:443, up to 256 flows, closed after 60 s of silence
+INFO: fallback: each source reaches it from a loopback address of its own
 INFO: fallback: new flow from 203.0.113.7:51234, 1252 B first datagram, QUIC v1 Initial
 INFO: fallback: 148 more new flows since the last line
+INFO: fallback: new flow from 198.51.100.4:40113 refused: more than 300 a second
 INFO: fallback: 10.60.0.2:43979 became a client; the backend answered its 5 datagrams (2939 B) with 8 datagrams, 6265 B
 INFO: fallback: last 300 s: 12 flows opened (3 open, 1 evicted, 8 closed quiet)
 INFO: fallback: to backend 340 datagrams 381000 B, from backend 512 datagrams 640000 B
+INFO: fallback: dropped 52 datagrams, 49 new flows refused (over 300 a second), 3 answers held back (3x rule)
 ```
 
-A line per new flow, at most about one a second, the rest counted; whether the first datagram looks like a QUIC v1 Initial; a summary every 5 minutes when something moved, and at shutdown.
+A line per new flow, at most about one a second, the rest counted; whether the first datagram looks like a QUIC v1 Initial; a refused flow the same way. A summary every 5 minutes when something moved, and at shutdown: two lines, and a third when something was dropped. For a site that is not on loopback the second line at the top says that its answers are held to 3 times what a source sent.
 
 ### Chain: several inputs on one port
 
@@ -244,7 +254,7 @@ strangers ───────────────────────�
 ```
 
 - Proxy A's `AWG_FALLBACK` is proxy B's listening address, B's own `AWG_FALLBACK` the site. The profiles (`H1`--`H4`, `S1`--`S4`, header protection key) differ: for A a client of B is a stranger.
-- A client of B reaches B through A's port. In A's journal it looks like any stranger, the real strangers show at the last stage. B sees the client at the address of A's flow socket, and a new flow is a new address: B follows the client as it follows a roaming one. If A drops the flow (`AWG_FALLBACK_MAX` too small, a flood of strangers), the client's next packet opens a new flow, B takes it for a roaming packet, and the tunnel goes on without a handshake. Keep `AWG_FALLBACK_IDLE` above the client's `PersistentKeepalive`.
+- A client of B reaches B through A's port. In A's journal it looks like any stranger, the real strangers show at the last stage. B sees the client at the address of A's flow socket, and a new flow is a new address: B follows the client as it follows a roaming one. If A drops the flow (`AWG_FALLBACK_MAX` too small, a flood of strangers), the client's next packet opens a new flow, B takes it for a roaming packet, and the tunnel goes on without a handshake. Keep `AWG_FALLBACK_IDLE` above the client's `PersistentKeepalive`. A flow its source keeps talking to is protected (see above), so an idle client of B is pushed out of A only by a table full of such flows.
 
 ### Checking
 

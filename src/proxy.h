@@ -269,7 +269,8 @@ typedef struct {
     _Atomic int stopped;            /* 4B */
     _Atomic int has_client;         /* 4B */
     _Atomic int last_active;        /* 4B */
-    _Atomic int last_remote_rx;     /* 4B — set when data received from remote */
+    _Atomic int last_remote_rx;     /* 4B — set when data received from remote (normal mode: that parsed as AmneziaWG) */
+    _Atomic int last_remote_resp;   /* 4B — normal mode: a handshake response (MAC1 checked with AWG_CLIENT_PUB) came */
     _Atomic int client_init;        /* 4B — client sent a WG handshake init */
     _Atomic int he_reset;           /* 4B — drop the learned family on next dial */
     _Atomic int reconnect_needed;   /* 4B */
@@ -652,30 +653,32 @@ static inline session_entry_t *session_get_by_server_index(proxy_t *p,
  * counter that leaps further ahead than SESSION_CTR_LEAP is not believed, so a
  * forged one cannot lock the client out for longer than the session lives.
  *
- * Returns 1 when the address changed. The c2s thread is the only writer of
- * addr and of the counter; a reply read mid-update may go out once to a
+ * Returns the entry whose address changed, NULL when nothing moved. The entry
+ * is handed back because looking it up again afterwards is not safe: the s2c
+ * thread can overwrite or drop it in between. The c2s thread is the only writer
+ * of addr and of the counter; a reply read mid-update may go out once to a
  * half-written address, as with any in-place update of this table. */
 #define SESSION_CTR_LEAP (1ULL << 24)
 
-static inline int session_follow_client(proxy_t *p, uint32_t sidx,
-                                        const cliaddr_t *from, uint64_t ctr) {
+static inline session_entry_t *session_follow_client(proxy_t *p, uint32_t sidx,
+                                                     const cliaddr_t *from, uint64_t ctr) {
     session_entry_t *e = session_get_by_server_index(p, sidx);
-    if (!e) return 0;
+    if (!e) return NULL;
     if (e->ctr_sidx != sidx) {      /* a new session in this entry */
         e->ctr_sidx = sidx;
         e->ctr_next = 0;
     }
     uint64_t next = e->ctr_next;
     if (next && (ctr < next || ctr - next > SESSION_CTR_LEAP))
-        return 0;                   /* a duplicate, a straggler or a forgery */
+        return NULL;                /* a duplicate, a straggler or a forgery */
     e->ctr_next = ctr + 1;
-    if (cliaddr_eq(&e->addr, from)) return 0;
+    if (cliaddr_eq(&e->addr, from)) return NULL;
     cliaddr_t old = e->addr;
     for (int i = 0; i < SESSION_TABLE_SIZE; i++)
         if (atomic_load_explicit(&p->sessions[i].valid, memory_order_acquire) &&
             cliaddr_eq(&p->sessions[i].addr, &old))
             p->sessions[i].addr = *from;
-    return 1;
+    return e;
 }
 
 /* Re-check DNS records (A and AAAA) for host: 0 = cur still present,
@@ -733,6 +736,45 @@ int rot_is_due(const rot_cfg_t *c, const rot_sched_t *s, uint32_t now);
  * cannot vouch for a new port, an init only does when the session is alive.
  * Tick arithmetic is unsigned, so the wrap is harmless. */
 int rot_window(const rot_cfg_t *c, uint32_t now, uint32_t busy, uint32_t client, int what);
+
+/* The remote's silence, judged once per 5 s tick of the main loop: the tunnel
+ * dropping what it learned (reconnect), a closed port giving way to the next
+ * (port hopping) and a profile that is never answered giving way to the next
+ * stage of a chain. A datagram only counts as an answer when it parses as
+ * AmneziaWG, and while the client's handshake initiation is unanswered only a
+ * handshake response does. Whatever else the remote sends proves nothing: a hub
+ * with AWG_FALLBACK hands the datagrams it cannot place to a website, which
+ * answers a client that was turned away — and, with wide H ranges, some of
+ * what a website says parses as a transport packet. */
+typedef struct {
+    int silent;        /* consecutive ticks without proof that the remote answers */
+    int unanswered;    /* an initiation went out and no handshake response came since */
+    int hop_rounds;    /* port hops since the last proof */
+    int fb_count;      /* ticks the client sent and the remote did not answer, for the chain */
+} silence_t;
+
+typedef struct {
+    int active;        /* a packet moved either way since the last tick */
+    int rx;            /* the remote sent something that parses (reverse and server mode: anything) */
+    int resp;          /* a handshake response came; its MAC1 verified when AWG_CLIENT_PUB is set */
+    int init;          /* the client sent a handshake initiation */
+} silence_in_t;
+
+typedef struct {
+    int checks_needed; /* AWG_TIMEOUT in ticks */
+    int hop_checks;    /* ticks that make a port give way, 0 = one port, no hopping */
+    int fb_checks;     /* ticks that make a profile give way, 0 = no chain */
+} silence_cfg_t;
+
+enum {
+    SIL_SWITCH_PROFILE = 1,   /* the profile has not been answered: the next stage */
+    SIL_HOP            = 2,   /* no answer on this port: another one */
+    SIL_HE_RESET       = 4,   /* ...and the family settled on may be the dead one */
+    SIL_RECONNECT      = 8,   /* silent for the whole timeout while the tunnel handshakes */
+};
+
+/* One tick: what to do about it, as SIL_* flags. */
+unsigned silence_tick(silence_t *s, const silence_in_t *in, const silence_cfg_t *c);
 
 /* Path MTU assumed until the kernel learns a smaller one from ICMP. */
 #define AWG_PATH_MTU 1500

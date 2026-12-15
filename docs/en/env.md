@@ -26,7 +26,7 @@
 | `AWG_DISABLE_COOKIES` | No | `off` | v3.1: never send a cookie reply outbound (`on`/`off`) |
 | `AWG_MODE` | No | `normal` | Operating mode: `normal`, `reverse`, `server` |
 | `AWG_FALLBACK` | No | -- | `server` mode: `host:port` of a UDP service (an HTTP/3 site, say) that gets every datagram that is not AmneziaWG. Unset: such datagrams are dropped, as before |
-| `AWG_FALLBACK_MAX` | No | `256` | Sources the fallback serves at once, one UDP socket each (1..65535); past that the one quiet for longest is let go |
+| `AWG_FALLBACK_MAX` | No | `256` | Sources the fallback serves at once, one UDP socket each (1..65535, and at most a quarter of the host's ephemeral UDP ports); past that the one quiet for longest is let go, a source not yet heard from twice before the others |
 | `AWG_FALLBACK_IDLE` | No | `60` | Seconds without a datagram either way before a fallback flow closes |
 | `AWG_FB_H1`--`AWG_FB_H4` | No | -- | Fallback chain stage 1: message types. Enables the chain |
 | `AWG_FB_S1`, `AWG_FB_S2` | Yes** | -- | Init/response padding for stage 1 |
@@ -238,16 +238,17 @@ In `reverse` and `server` modes, `AWG_REMOTE` points to the WireGuard server (no
 
 `AWG_FALLBACK` is where those datagrams go, `host:port`; an IP address is best, a name is resolved once, at start. Unset, nothing changes: what is not AmneziaWG is dropped, as before. In any other mode the variable is ignored with a log line.
 
-A source (address and port) that holds a live session is a client, and everything it sends is handled as always, its own decoys and junk before a re-handshake included. Any other source is a client only while it speaks AmneziaWG: a handshake initiation (its MAC1 must verify against `AWG_SERVER_PUB`), or a packet that names a live session by its receiver index, which is a client that moved to a new address. The rest is the fallback's. How the flows work, what the journal says, the limits and how to chain two proxies: [server mode](server-mode.md#a-real-site-on-the-same-port-awg_fallback).
+A source (address and port) that holds a live session is a client, and everything it sends is handled as always, its own decoys and junk before a re-handshake included. Any other source is a client only while it speaks AmneziaWG: a handshake initiation (its MAC1 must verify against `AWG_SERVER_PUB`, and it must not be a byte-for-byte copy of one already accepted: a copy is a stranger's), or a packet that names a live session by its receiver index, which is a client that moved to a new address. The rest is the fallback's. How the flows work, what the journal says, the limits and how to chain two proxies: [server mode](server-mode.md#a-real-site-on-the-same-port-awg_fallback).
 
 ```
+AWG_LISTEN=203.0.113.7:443    # the hub's public address
 AWG_FALLBACK=127.0.0.1:443    # a site's HTTP/3 listener on the same host
-AWG_FALLBACK=172.17.0.3:443   # a decoy site in a neighbouring container
+AWG_FALLBACK=172.17.0.3:443   # ...or a decoy site in a neighbouring container
 AWG_FALLBACK_MAX=256          # sources served at once (default)
 AWG_FALLBACK_IDLE=60          # seconds of silence before a flow closes (default)
 ```
 
-The target must not be this proxy: with the same port and an address of this host that the listening socket also takes, the proxy refuses to start (`AWG_FALLBACK points at this proxy's own listening address`).
+The target must not be this proxy: the same address AND the same port. With `AWG_LISTEN=:443` (every address) a site on `127.0.0.1:443` *is* the proxy's own port, and the proxy refuses to start (`AWG_FALLBACK points at this proxy's own listening address`): listen on the public address (`AWG_LISTEN=<public IP>:443`, as above), or put the site on another port or host. A hub on `AWG_LISTEN=:39418` with its site on `127.0.0.1:443` starts: the ports differ. A name that did not resolve at start is checked again when it does; if it then points at this proxy, nothing is relayed to it (one line in the log).
 
 ### Optional -- Network and Diagnostics
 
