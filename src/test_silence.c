@@ -7,9 +7,12 @@
  * client never reconnects, never hops to the next port and never tries the next
  * profile of its chain. Every tick below is what the main loop saw in 5 s. */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "test.h"
 #include "proxy.h"
+#include "transform.h"
+#include "blake2s.h"
 
 #define TIMEOUT_TICKS 36     /* AWG_TIMEOUT 180 s */
 
@@ -176,6 +179,144 @@ static void test_reverse_and_server_mode_keep_their_behaviour(void) {
     ASSERT_EQ(first_tick(&s, &heard, &c, 300, ~0u), 0);
 }
 
+
+/* ---- which response is the answer ---- */
+
+static void resp_with(uint8_t *resp, uint32_t sender, uint32_t receiver) {
+    memset(resp, 0xC3, WG_RESP_SIZE);
+    memcpy(resp, &(uint32_t){ WG_HANDSHAKE_RESPONSE }, 4);
+    memcpy(resp + 4, &sender, 4);
+    memcpy(resp + 8, &receiver, 4);
+}
+
+/* The server answers the initiation it got, and says whose it is: the
+ * response's receiver index is the sender index of that initiation, which the
+ * client's proxy read in the clear when it went out. MAC1 may be unprovable (a
+ * hub that does not rewrite it for this client: its key is not in
+ * AWG_CLIENT_PUBS, or it holds someone else's AWG_CLIENT_PUB and H2 is not 2):
+ * the response is the answer all the same. */
+static void test_a_response_that_names_one_of_the_recent_initiations_answers(void) {
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    uint8_t resp[WG_RESP_SIZE];
+    init_idx_note(p, 0x11110001u);
+    init_idx_note(p, 0x22220002u);                         /* WireGuard retried: the first one may still be answered */
+    resp_with(resp, 0x77, 0x11110001u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    resp_with(resp, 0x77, 0x22220002u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    resp_with(resp, 0x77, 0x33330003u);                    /* nobody asked */
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 0);
+    ASSERT_EQ(response_answers_init(p, 1, resp, WG_RESP_SIZE), 1);   /* MAC1 verified is the other proof */
+    resp_with(resp, 0x77, 0);                              /* no index is not an index */
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 0);
+    resp_with(resp, 0x77, 0x11110001u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE - 1), 0);   /* not a response */
+    ASSERT_EQ(response_answers_init(p, 1, resp, WG_RESP_SIZE + 1), 0);
+    free(p);
+}
+
+/* WireGuard picks a new index for every initiation: the last few are kept. */
+static void test_the_last_initiations_are_remembered(void) {
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    uint8_t resp[WG_RESP_SIZE];
+    for (uint32_t i = 1; i <= 7; i++) init_idx_note(p, 0x1000u + i);
+    for (uint32_t i = 1; i <= 7; i++) {
+        resp_with(resp, 1, 0x1000u + i);
+        ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), i > 7 - AWG_INIT_IDX_N);
+    }
+    free(p);
+}
+
+/* What a website says to a client that was turned away may parse as a handshake
+ * response; none of it names an initiation. */
+static void test_what_a_site_says_names_no_initiation(void) {
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    init_idx_note(p, 0xDEADBEEFu);
+    uint8_t resp[WG_RESP_SIZE];
+    uint32_t seed = 0x1234567u;
+    int hits = 0;
+    for (int i = 0; i < 200000; i++) {
+        for (int k = 0; k < WG_RESP_SIZE; k++) resp[k] = (uint8_t)((seed = seed * 1664525u + 1013904223u) >> 24);
+        hits += response_answers_init(p, 0, resp, WG_RESP_SIZE);
+    }
+    ASSERT_EQ(hits, 0);
+    free(p);
+}
+
+/* The client's own profile as the lab runs it: wide H ranges, header protection,
+ * trailers, and a key the hub cannot make MAC1 verify with. */
+static void wide_client(awg_config_t *cfg) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode = AWG_MODE_NORMAL;
+    cfg->jc = 3; cfg->jmin = 50; cfg->jmax = 300;
+    cfg->s1 = 113; cfg->s2 = 57; cfg->s3 = 33; cfg->s4 = 23;
+    cfg->h1 = (hrange_t){1000000000u, 1500000000u};
+    cfg->h2 = (hrange_t){1600000000u, 2100000000u};
+    cfg->h3 = (hrange_t){2200000000u, 2700000000u};
+    cfg->h4 = (hrange_t){2800000000u, 4000000000u};
+    for (int i = 0; i < 32; i++) cfg->hp_key[i] = (uint8_t)(i * 7 + 1);
+    cfg->hp_on = 1;
+    cfg->rt = 1;
+    for (int i = 0; i < 32; i++) cfg->client_pub[i] = (uint8_t)(i * 3 + 5);
+    config_compute(cfg);
+}
+
+/* A response as a hub puts it on the wire when it holds someone else's key for
+ * this client: the MAC1 does not verify, the receiver index is as WireGuard wrote it. */
+static int hub_response(awg_config_t *cfg, uint8_t *wire, uint32_t receiver, uint64_t seed) {
+    uint8_t buf[2048], other[32], other_key[32];   /* room for the longest tail the window allows */
+    memset(buf, 0, sizeof(buf));
+    uint8_t *d = buf + 256;
+    memset(d, 0x5C, WG_RESP_SIZE);
+    memcpy(d, &(uint32_t){ WG_HANDSHAKE_RESPONSE }, 4);
+    memcpy(d + 8, &receiver, 4);
+    for (int i = 0; i < 32; i++) other[i] = (uint8_t)(i * 11 + 1);
+    compute_mac1_key(other, other_key);
+    awg_window_note(cfg, 1200);
+    int out_len, junk;
+    uint8_t *w = transform_outbound_profile(buf, 256, WG_RESP_SIZE, cfg, config_active_profile(cfg), other_key,
+                                            seed, &out_len, &junk);
+    memcpy(wire, w, (size_t)out_len);
+    return out_len;
+}
+
+/* The response of a hub that cannot make MAC1 verify names the client's
+ * initiation, and that is read off the wire, before the datagram is taken for the
+ * cookie reply or transport data that wide H ranges make of a third of them. */
+static void test_a_response_is_known_on_the_wire_by_the_initiation_it_names(void) {
+    static awg_config_t cfg;
+    wide_client(&cfg);
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    p->cfg = &cfg;
+    const awg_profile_t *pr = config_active_profile(&cfg);
+    init_idx_note(p, 0xA1B2C3D4u);
+    uint8_t wire[2048];
+    int named = 0, other = 0, proved = 0, as_response = 0;
+    for (uint64_t i = 1; i <= 3000; i++) {
+        awg_hp_ks_t ks = { .valid = 0 };
+        int n = hub_response(&cfg, wire, 0xA1B2C3D4u, i * 0x9E3779B97F4A7C15ull);
+        proved += awg_response_proved(&cfg, pr, wire, n, &ks);
+        named += response_names_init(p, pr, wire, n, &ks);
+        uint8_t copy[2048];
+        memcpy(copy, wire, (size_t)n);
+        int out_len;
+        uint8_t *res = transform_inbound_profile(copy, n, &cfg, pr, &ks, 1, &out_len);
+        uint32_t type;
+        if (res) {
+            memcpy(&type, res, 4);
+            as_response += type == WG_HANDSHAKE_RESPONSE && out_len == WG_RESP_SIZE;
+        }
+        n = hub_response(&cfg, wire, 0x01020304u, i * 0x9E3779B97F4A7C15ull);   /* names nothing of ours */
+        awg_hp_ks_t ks2 = { .valid = 0 };
+        other += response_names_init(p, pr, wire, n, &ks2);
+    }
+    ASSERT_EQ(proved, 0);                                  /* the hub's MAC1 cannot be verified */
+    ASSERT_EQ(named, 3000);
+    ASSERT_EQ(as_response, 3000);                          /* none of them lost to a lookalike */
+    ASSERT_EQ(other, 0);
+    free(p);
+}
+
 int main(void) {
     printf("=== silence watchdog tests ===\n");
     RUN_TEST(an_established_tunnel_is_left_alone);
@@ -187,5 +328,9 @@ int main(void) {
     RUN_TEST(a_profile_switch_starts_a_new_count);
     RUN_TEST(a_silent_client_does_not_switch_profiles);
     RUN_TEST(reverse_and_server_mode_keep_their_behaviour);
+    RUN_TEST(a_response_that_names_one_of_the_recent_initiations_answers);
+    RUN_TEST(the_last_initiations_are_remembered);
+    RUN_TEST(what_a_site_says_names_no_initiation);
+    RUN_TEST(a_response_is_known_on_the_wire_by_the_initiation_it_names);
     TEST_MAIN_END();
 }

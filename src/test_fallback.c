@@ -71,6 +71,7 @@ static void test_probe_accepts_a_valid_initiation(void) {
             awg_probe_t pb;
             awg_probe_inbound(&cfg, &cfg.profiles[0], pkt, n, NULL, &pb);
             ASSERT_EQ(pb.init, 1);
+            ASSERT_EQ(pb.sidx, 0x1234u);   /* the index the session is filed under */
         }
     }
 }
@@ -755,7 +756,7 @@ static void test_probe_reads_the_mac1_a_copy_shares(void) {
             ASSERT_EQ(pb.init, 1);
             memcpy(copy, wire, (size_t)n);
             int out_len;
-            uint8_t *out = transform_inbound_profile(copy, n, &cfg, &cfg.profiles[0], NULL, &out_len);
+            uint8_t *out = transform_inbound_profile(copy, n, &cfg, &cfg.profiles[0], NULL, 0, &out_len);
             ASSERT(out != NULL);
             ASSERT_EQ(out_len, WG_INIT_SIZE);
             ASSERT_MEM_EQ(pb.mac1, out + 116, 16);
@@ -785,9 +786,9 @@ static void test_a_copy_of_an_accepted_initiation_is_a_strangers(void) {
             /* What c2s does with it: decode, record, remember. */
             memcpy(copy, wire, (size_t)n);
             int out_len;
-            uint8_t *out = transform_inbound_profile(copy, n, &r.cfg, &r.cfg.profiles[0], NULL, &out_len);
+            uint8_t *out = transform_inbound_profile(copy, n, &r.cfg, &r.cfg.profiles[0], NULL, 0, &out_len);
             ASSERT(out != NULL);
-            fb_init_note(r.p, out + 116);
+            fb_init_note(r.p, out + 116, 0x1234);
 
             ASSERT(!fb_ours(r.p, wire, n));              /* the same bytes, from anywhere */
             /* Changing what MAC1 does not cover changes nothing: the padding past the nonce... */
@@ -841,7 +842,7 @@ static void test_the_replay_cache_keeps_the_last_few_thousand(void) {
     for (uint64_t i = 0; i < total; i++) {
         mac_of(mac, i * 0x9E3779B97F4A7C15ULL + 1);
         ASSERT(!fb_init_seen(r.p, mac));
-        fb_init_note(r.p, mac);
+        fb_init_note(r.p, mac, 1);
         ASSERT(fb_init_seen(r.p, mac));
     }
     for (uint64_t i = 0; i < total; i++) {
@@ -850,7 +851,7 @@ static void test_the_replay_cache_keeps_the_last_few_thousand(void) {
     }
     /* One already there takes no slot: the oldest is kept as long as it was. */
     mac_of(mac, (total - 1) * 0x9E3779B97F4A7C15ULL + 1);
-    for (int i = 0; i < 10000; i++) fb_init_note(r.p, mac);
+    for (int i = 0; i < 10000; i++) fb_init_note(r.p, mac, 1);
     mac_of(mac, (total - FB_SEEN_SLOTS) * 0x9E3779B97F4A7C15ULL + 1);
     ASSERT(fb_init_seen(r.p, mac));
     rig_stop(&r);
@@ -863,12 +864,12 @@ static void test_the_replay_cache_forgets_from_the_middle_of_a_chain(void) {
     ASSERT_EQ(rig_start(&r, 8, 60), 0);
     uint8_t mac[16];
     const uint64_t k[3] = { 0x1000123ull, 0x2000123ull, 0x3000123ull };   /* one bucket */
-    for (int i = 0; i < 3; i++) { mac_of(mac, k[i]); fb_init_note(r.p, mac); }
-    for (uint64_t i = 0; i < FB_SEEN_SLOTS - 3; i++) { mac_of(mac, ((i + 1) << 12) | 0x400); fb_init_note(r.p, mac); }
+    for (int i = 0; i < 3; i++) { mac_of(mac, k[i]); fb_init_note(r.p, mac, 1); }
+    for (uint64_t i = 0; i < FB_SEEN_SLOTS - 3; i++) { mac_of(mac, ((i + 1) << 12) | 0x400); fb_init_note(r.p, mac, 1); }
     for (int i = 0; i < 3; i++) { mac_of(mac, k[i]); ASSERT(fb_init_seen(r.p, mac)); }   /* the ring is full */
     for (int gone = 0; gone < 3; gone++) {
         mac_of(mac, ((9000ull + (uint64_t)gone) << 12) | 0x400);
-        fb_init_note(r.p, mac);
+        fb_init_note(r.p, mac, 1);
         for (int i = 0; i < 3; i++) {
             mac_of(mac, k[i]);
             ASSERT_EQ(fb_init_seen(r.p, mac), i > gone);
@@ -942,7 +943,7 @@ static void test_the_protected_list_has_a_ceiling(void) {
         relay_at(&r, &a[i], "x", 5);
     }
     r.now += 1100;
-    for (int i = 0; i < 8; i++) relay_at(&r, &a[i], "y", 5);   /* promoted in this order */
+    for (int i = 0; i < 8; i++) relay_at(&r, &a[i], "y", 300);   /* promoted in this order, a token each */
     const awg_fb_t *fb = r.p->fb;
     ASSERT_EQ(fb->protect.n, 6u);
     ASSERT_EQ(fb->probation.n, 2u);
@@ -1172,28 +1173,28 @@ static void test_answers_to_a_silent_source_are_held_to_three_times(void) {
     }
     int s = udp_bound();
     cliaddr_t src = addr_of(s);
-    char hundred[100], buf[2048];
-    memset(hundred, 'q', sizeof(hundred));
-    relay(&r, &src, hundred);
+    char big[1300], buf[2048];
+    memset(big, 'q', sizeof(big));
+    relay(&r, &src, big);
     struct sockaddr_storage from;
     socklen_t fl = sizeof(from);
-    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
-    for (int i = 0; i < 10; i++) sendto(r.backend_fd, hundred, sizeof(hundred), 0, (struct sockaddr *)&from, fl);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 1300);
+    for (int i = 0; i < 10; i++) sendto(r.backend_fd, big, sizeof(big), 0, (struct sockaddr *)&from, fl);
     usleep(5000);
     fb_step(r.p, 200);
     int got = 0;
     while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
-    ASSERT_EQ(got, 3);                         /* 300 bytes for 100 */
+    ASSERT_EQ(got, 3);                         /* 3900 bytes for 1300 */
     fb_stats_t st;
     fb_stats(r.p, &st);
     ASSERT_EQ(st.capped, 7u);
     ASSERT_EQ(st.from_dgrams, 3u);
     ASSERT(st.dropped >= 7u);
 
-    /* The source speaks again after an answer: it hears us, and the limit is lifted. */
-    relay(&r, &src, hundred);
-    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
-    for (int i = 0; i < 10; i++) sendto(r.backend_fd, hundred, sizeof(hundred), 0, (struct sockaddr *)&from, fl);
+    /* The source speaks again after an answer: what is not QUIC is released. */
+    relay(&r, &src, big);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 1300);
+    for (int i = 0; i < 10; i++) sendto(r.backend_fd, big, sizeof(big), 0, (struct sockaddr *)&from, fl);
     usleep(5000);
     fb_step(r.p, 200);
     got = 0;
@@ -1214,20 +1215,20 @@ static void test_what_a_source_sent_before_any_answer_counts_for_its_allowance(v
     }
     int s = udp_bound();
     cliaddr_t src = addr_of(s);
-    char hundred[100], buf[2048];
-    memset(hundred, 'q', sizeof(hundred));
-    relay(&r, &src, hundred);
-    relay(&r, &src, hundred);                  /* two before the backend says anything */
+    char big[1300], buf[2048];
+    memset(big, 'q', sizeof(big));
+    relay(&r, &src, big);
+    relay(&r, &src, big);                      /* two before the backend says anything */
     struct sockaddr_storage from;
     socklen_t fl = sizeof(from);
-    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
-    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
-    for (int i = 0; i < 10; i++) sendto(r.backend_fd, hundred, sizeof(hundred), 0, (struct sockaddr *)&from, fl);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 1300);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 1300);
+    for (int i = 0; i < 10; i++) sendto(r.backend_fd, big, sizeof(big), 0, (struct sockaddr *)&from, fl);
     usleep(5000);
     fb_step(r.p, 200);
     int got = 0;
     while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
-    ASSERT_EQ(got, 6);                         /* 600 bytes for 200 */
+    ASSERT_EQ(got, 6);                         /* 7800 bytes for 2600 */
     close(s);
     rig_stop(&r);
 }
@@ -1284,6 +1285,455 @@ static void test_an_answer_too_long_to_forward_whole_is_dropped(void) {
     rig_stop(&r);
 }
 
+
+/* ---- what a source must show to be heard ---- */
+
+/* A QUIC long header packet as a datagram of n bytes: the version, the
+ * destination and source connection IDs, filler after. */
+static int quic_pkt(uint8_t *o, int n, uint8_t first, uint32_t ver, const uint8_t *dc, int dl,
+                    const uint8_t *sc, int sl) {
+    memset(o, 0x5A, (size_t)n);
+    o[0] = first;
+    o[1] = (uint8_t)(ver >> 24); o[2] = (uint8_t)(ver >> 16); o[3] = (uint8_t)(ver >> 8); o[4] = (uint8_t)ver;
+    o[5] = (uint8_t)dl;
+    memcpy(o + 6, dc, (size_t)dl);
+    o[6 + dl] = (uint8_t)sl;
+    memcpy(o + 7 + dl, sc, (size_t)sl);
+    return n;
+}
+
+static void relay_n(rig_t *r, const cliaddr_t *src, const uint8_t *d, int n) {
+    fb_relay(r->p, src, d, n);
+    fb_kick(r->p);
+    fb_step(r->p, 200);
+}
+
+static const uint8_t CID_C[8] = { 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18 };   /* the client's first destination ID */
+static const uint8_t CID_C2[4] = { 0x21, 0x22, 0x23, 0x24 };                          /* the client's source ID */
+static const uint8_t CID_S[4] = { 0xAA, 0xBB, 0xCC, 0xDD };                           /* the one the server chose */
+
+/* One source that sent a QUIC Initial of 1200 B to a backend on ::1, which
+ * cannot tell sources apart: its flow is open and answers are limited. */
+typedef struct {
+    rig_t r;
+    int s;
+    cliaddr_t src;
+    struct sockaddr_storage from;
+    socklen_t fl;
+} conv_t;
+
+static int conv_start(conv_t *c) {
+    if (rig_start6(&c->r, 8, 600) != 0) {      /* no IPv6 loopback here */
+        rig_abort(&c->r);
+        return -1;
+    }
+    c->s = udp_bound();
+    c->src = addr_of(c->s);
+    uint8_t pkt[1200], buf[2048];
+    quic_pkt(pkt, 1200, 0xC0, 1, CID_C, 8, CID_C2, 4);
+    relay_n(&c->r, &c->src, pkt, 1200);
+    c->fl = sizeof(c->from);
+    if (recvfrom(c->r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&c->from, &c->fl) != 1200) return -2;
+    return 0;
+}
+
+static void conv_stop(conv_t *c) {
+    close(c->s);
+    rig_stop(&c->r);
+}
+
+/* The backend says d, count times; how many reach the source. */
+static int conv_answers(conv_t *c, const uint8_t *d, int len, int count) {
+    uint8_t buf[2048];
+    for (int i = 0; i < count; i++) sendto(c->r.backend_fd, d, (size_t)len, 0, (struct sockaddr *)&c->from, c->fl);
+    usleep(5000);
+    fb_step(c->r.p, 200);
+    int got = 0;
+    while (recv(c->s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    return got;
+}
+
+/* The source says d. */
+static void conv_says(conv_t *c, const uint8_t *d, int len) {
+    relay_n(&c->r, &c->src, d, len);
+    backend_drain(&c->r, NULL);
+}
+
+/* The first flight of a QUIC server is long header packets with the source ID
+ * it chose. A spoofed source never sees it; the first thing a real client does
+ * with it is name it as the destination of what it sends next. */
+static void test_the_connection_id_of_an_answer_proves_that_a_source_hears_it(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 6), 3);       /* 3600 bytes for the 1200 it sent */
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    ASSERT(f != NULL);
+    ASSERT_EQ(f->quic_ok, 0);
+    ASSERT_EQ(f->scid_n, 1);
+
+    uint8_t ack[1200];                                     /* its next Initial names the server's ID */
+    quic_pkt(ack, 1200, 0xC0, 1, CID_S, 4, CID_C2, 4);
+    conv_says(&c, ack, 1200);
+    ASSERT_EQ(f->quic_ok, 1);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 6), 6);       /* nothing is held back any more */
+    conv_stop(&c);
+}
+
+/* Sending again proves nothing for QUIC: a spoofer does that blind, and the
+ * long headers a token lets the server send many times over stay held. */
+static void test_sending_twice_is_no_proof_for_quic(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200], again[1200];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 6), 3);
+    quic_pkt(again, 1200, 0xC0, 1, CID_C, 8, CID_C2, 4);   /* again, with the ID it chose itself */
+    conv_says(&c, again, 1200);
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    ASSERT_EQ(f->quic_ok, 0);
+    ASSERT_EQ(f->spoke, 1);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 6), 3);       /* 1200 more sent, 3600 more allowed */
+    fb_stats_t st;
+    fb_stats(c.r.p, &st);
+    ASSERT_EQ(st.capped, 6u);
+
+    /* What is not a QUIC long header is released by speaking again, as ever. */
+    uint8_t other[1000];
+    memset(other, 0x33, sizeof(other));
+    ASSERT_EQ(conv_answers(&c, other, 1000, 5), 5);
+    conv_stop(&c);
+}
+
+/* A short header carries the destination ID right after the first byte. */
+static void test_a_short_header_that_names_the_connection_id_proves_it_too(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200], sh[100];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 1), 1);
+    memset(sh, 0x77, sizeof(sh));
+    sh[0] = 0x43;
+    memcpy(sh + 1, CID_C, 4);                              /* not the one it was given */
+    conv_says(&c, sh, sizeof(sh));
+    ASSERT_EQ(find_flow(&c.r, &c.src)->quic_ok, 0);
+    sh[0] = 0x03;                                          /* the right ID, but no fixed bit */
+    memcpy(sh + 1, CID_S, 4);
+    conv_says(&c, sh, sizeof(sh));
+    ASSERT_EQ(find_flow(&c.r, &c.src)->quic_ok, 0);
+    sh[0] = 0x43;
+    conv_says(&c, sh, sizeof(sh));
+    ASSERT_EQ(find_flow(&c.r, &c.src)->quic_ok, 1);
+    conv_stop(&c);
+}
+
+/* Version Negotiation echoes the client's own ID back as its source ID, and an
+ * ID too short to be a secret is no secret: neither is taken for the server's. */
+static void test_what_a_spoofer_could_know_is_not_taken_for_a_connection_id(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    uint8_t vn[100], shortid[1200], again[1200];
+    quic_pkt(vn, 100, 0x80, 0, CID_C2, 4, CID_C, 8);       /* Version Negotiation: source ID = the client's own */
+    ASSERT_EQ(conv_answers(&c, vn, 100, 1), 1);            /* it is not held back, it is not learned */
+    ASSERT_EQ(f->scid_n, 0);
+    quic_pkt(shortid, 1200, 0xC0, 1, CID_C2, 4, CID_S, 3);
+    ASSERT_EQ(conv_answers(&c, shortid, 1200, 1), 1);
+    ASSERT_EQ(f->scid_n, 0);
+    quic_pkt(again, 1200, 0xC0, 1, CID_C, 8, CID_C2, 4);   /* the ID it sent in its own first datagram */
+    conv_says(&c, again, 1200);
+    ASSERT_EQ(f->quic_ok, 0);
+    conv_stop(&c);
+}
+
+/* The proof is of what was passed on: an answer the limit held back teaches the
+ * source nothing, so its ID is not learned either. */
+static void test_only_ids_that_reached_the_source_are_learned(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t first[1200], second[1200];
+    const uint8_t other[4] = { 0xEE, 0xEE, 0xEE, 0xEE };
+    quic_pkt(first, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    quic_pkt(second, 1200, 0xC0, 1, CID_C2, 4, other, 4);
+    ASSERT_EQ(conv_answers(&c, first, 1200, 3), 3);        /* the whole allowance */
+    ASSERT_EQ(conv_answers(&c, second, 1200, 1), 0);       /* held back */
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    ASSERT_EQ(f->scid_n, 1);
+    ASSERT_MEM_EQ(f->scid[0], CID_S, 4);
+    conv_stop(&c);
+}
+
+/* A source that has spoken again is released for what is not QUIC, and only
+ * for that: a QUIC server's long headers stay held until its ID comes back. */
+static void test_speaking_again_does_not_release_quic_long_headers(void) {
+    rig_t r;
+    if (rig_start6(&r, 8, 600) != 0) {
+        rig_abort(&r);
+        return;
+    }
+    int s = udp_bound();
+    cliaddr_t src = addr_of(s);
+    uint8_t hundred[100], buf[2048], long_hdr[1000], plain[1000];
+    memset(hundred, 'q', sizeof(hundred));
+    relay_n(&r, &src, hundred, 100);                       /* a small first datagram: no QUIC Initial */
+    struct sockaddr_storage from;
+    socklen_t fl = sizeof(from);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
+    sendto(r.backend_fd, "ten bytes!", 10, 0, (struct sockaddr *)&from, fl);
+    usleep(5000);
+    fb_step(r.p, 200);
+    ASSERT_EQ(recv(s, buf, sizeof(buf), 0), 10);
+    relay_n(&r, &src, hundred, 100);                       /* it spoke again after an answer */
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 100);
+    quic_pkt(long_hdr, 1000, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    memset(plain, 0x33, sizeof(plain));
+    int got = 0;
+    for (int i = 0; i < 6; i++) sendto(r.backend_fd, long_hdr, sizeof(long_hdr), 0, (struct sockaddr *)&from, fl);
+    usleep(5000);
+    fb_step(r.p, 200);
+    while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    ASSERT_EQ(got, 3);                                     /* 3010 of the 3600 allowed: the fourth does not fit */
+    got = 0;
+    for (int i = 0; i < 6; i++) sendto(r.backend_fd, plain, sizeof(plain), 0, (struct sockaddr *)&from, fl);
+    usleep(5000);
+    fb_step(r.p, 200);
+    while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    ASSERT_EQ(got, 6);                                     /* what is not QUIC goes on */
+    close(s);
+    rig_stop(&r);
+}
+
+/* A client of the next stage that sends no decoys: its first datagram is an
+ * initiation of 148 bytes, and the response that comes back (with a big S2, or
+ * a trailer) can be many times that. The allowance has a floor. */
+static void test_a_response_bigger_than_three_times_the_initiation_gets_through(void) {
+    rig_t r;
+    if (rig_start6(&r, 8, 600) != 0) {
+        rig_abort(&r);
+        return;
+    }
+    int s = udp_bound();
+    cliaddr_t src = addr_of(s);
+    uint8_t init[148], resp[1400], buf[2048];
+    memset(init, 0x11, sizeof(init));
+    memset(resp, 0x22, sizeof(resp));
+    relay_n(&r, &src, init, 148);
+    struct sockaddr_storage from;
+    socklen_t fl = sizeof(from);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl), 148);
+    for (int i = 0; i < 4; i++) sendto(r.backend_fd, resp, sizeof(resp), 0, (struct sockaddr *)&from, fl);
+    usleep(5000);
+    fb_step(r.p, 200);
+    int got = 0;
+    while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    ASSERT_EQ(got, 2);                                     /* 3 x 1200 B, not 3 x 148 B */
+    close(s);
+    rig_stop(&r);
+}
+
+/* ---- a copy of an initiation, and the client's own replay ---- */
+
+/* What c2s does with an accepted initiation: its session, the replay cache. */
+static session_entry_t *accept_init(rig_t *r, const uint8_t *wire, int n, const cliaddr_t *from, uint64_t now,
+                                    int *fresh) {
+    awg_probe_t pb;
+    awg_probe_inbound(&r->cfg, &r->cfg.profiles[0], wire, n, NULL, &pb);
+    session_entry_t *e = session_put_prof(r->p, pb.sidx, from, 0);
+    *fresh = fb_init_note_at(r->p, pb.mac1, pb.sidx, now);
+    if (*fresh) fb_known_note(r->p, from, e);
+    return e;
+}
+
+/* The client proxy sends its first initiation on both address families of a
+ * hub that has both, and again until one of them answers. The copy from the
+ * other address is the client's own while WireGuard has not answered; it moves
+ * the session there, and does not make that address a client. */
+static void test_a_copy_of_an_initiation_is_the_clients_own_replay_until_wireguard_answers(void) {
+    for (int hp = 0; hp < 2; hp++) {
+        rig_t r;
+        ASSERT_EQ(rig_start_hub(&r, hp, 1), 0);
+        awg_window_note(&r.cfg, 1200);
+        uint8_t wire[AWG_PACKET_BUF_SIZE];
+        const uint32_t sidx = 0x51515151u;
+        int n = client_wire(&r.cfg, wire, WG_HANDSHAKE_INIT, WG_INIT_SIZE, sidx, 0);
+        cliaddr_t first = fake_addr(4400), second = fake_ip(0x0A000002u, 4400);
+        const uint64_t t0 = 1000000;
+        int fresh;
+
+        ASSERT(fb_ours_at(r.p, wire, n, t0));                    /* a new initiation */
+        session_entry_t *e = accept_init(&r, wire, n, &first, t0, &fresh);
+        ASSERT_EQ(fresh, 1);
+        ASSERT(fb_known(r.p, &first));
+
+        /* The same bytes from the other address, before WireGuard has answered. */
+        ASSERT(fb_ours_at(r.p, wire, n, t0 + 100));
+        accept_init(&r, wire, n, &second, t0 + 100, &fresh);     /* the session moves... */
+        ASSERT_EQ(fresh, 0);
+        ASSERT(cliaddr_eq(&e->addr, &second));
+        ASSERT(!fb_known(r.p, &second));                         /* ...and the copy made no client */
+        ASSERT(fb_ours_at(r.p, wire, n, t0 + FB_HE_WINDOW_MS - 1));
+        /* Its own transport, naming the session where it sits, does. */
+        session_set_server_index(r.p, e, 0x00ABCDEFu);
+        fb_known_note_session(r.p, &second, 0x00ABCDEFu);
+        ASSERT(fb_known(r.p, &second));
+
+        /* WireGuard has answered: any later copy is a stranger's. */
+        ASSERT(!fb_ours_at(r.p, wire, n, t0 + 200));
+        rig_stop(&r);
+    }
+}
+
+/* Only the first minutes of a session: after FB_HE_WINDOW_MS, with no session
+ * to move, or when the copy came with a different MAC1, it is a stranger's. */
+static void test_the_clients_replay_window_is_short(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start_hub(&r, 1, 1), 0);
+    awg_window_note(&r.cfg, 1200);
+    uint8_t wire[AWG_PACKET_BUF_SIZE], other[AWG_PACKET_BUF_SIZE];
+    int n = client_wire(&r.cfg, wire, WG_HANDSHAKE_INIT, WG_INIT_SIZE, 0x6161, 0);
+    cliaddr_t first = fake_addr(4500);
+    const uint64_t t0 = 2000000;
+    int fresh;
+
+    /* No session behind the copy: nothing to move. */
+    awg_probe_t pb;
+    awg_probe_inbound(&r.cfg, &r.cfg.profiles[0], wire, n, NULL, &pb);
+    ASSERT_EQ(fb_init_note_at(r.p, pb.mac1, pb.sidx, t0), 1);
+    ASSERT(!fb_ours_at(r.p, wire, n, t0 + 10));
+
+    /* With the session, until the window is up. A copy noted again does not move
+     * the clock: the window runs from the original. */
+    accept_init(&r, wire, n, &first, t0, &fresh);
+    ASSERT_EQ(fresh, 0);
+    ASSERT(fb_ours_at(r.p, wire, n, t0 + 10));
+    ASSERT_EQ(fb_init_note_at(r.p, pb.mac1, pb.sidx, t0 + FB_HE_WINDOW_MS - 100), 0);
+    ASSERT(!fb_ours_at(r.p, wire, n, t0 + FB_HE_WINDOW_MS));
+
+    /* Another initiation is a client's, as ever. */
+    n = client_wire(&r.cfg, other, WG_HANDSHAKE_INIT, WG_INIT_SIZE, 0x6162, 0);
+    ASSERT(fb_ours_at(r.p, other, n, t0 + 10));
+    rig_stop(&r);
+}
+
+/* A session moved by a copy is not found by the known table until its source
+ * proves itself by a transport that names it: the session must sit there. */
+static void test_a_source_is_a_client_when_its_transport_names_the_session_at_its_address(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 8, 60), 0);
+    cliaddr_t a = fake_addr(4600), b = fake_addr(4601);
+    session_entry_t *e = session_put_prof(r.p, 99, &a, 0);
+    session_set_server_index(r.p, e, 0x0A0B0C0Du);
+    fb_known_note_session(r.p, &b, 0x0A0B0C0Du);            /* the session is elsewhere */
+    ASSERT(!fb_known(r.p, &b));
+    fb_known_note_session(r.p, &a, 0x0A0B0C0Eu);            /* no such session */
+    ASSERT(!fb_known(r.p, &a));
+    fb_known_note_session(r.p, &a, 0x0A0B0C0Du);
+    ASSERT(fb_known(r.p, &a));
+    rig_stop(&r);
+}
+
+/* ---- promotions to the protected list are metered ---- */
+
+/* Sending twice is all it takes a spoofer to ask for a place on the protected
+ * list, so places are given FB_PROMOTE_RATE a second, in a burst of FB_PROMOTE_BURST. */
+static void test_promotions_are_metered(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 64, 600), 0);                   /* 48 may be protected */
+    cliaddr_t a[16];
+    for (int i = 0; i < 16; i++) {
+        a[i] = fake_addr((uint16_t)(15000 + i));
+        relay_at(&r, &a[i], "x", 1);
+    }
+    r.now += 1100;
+    for (int i = 0; i < 16; i++) relay_at(&r, &a[i], "y", 0);   /* all of them speak again at once */
+    ASSERT_EQ(r.p->fb->protect.n, (uint32_t)FB_PROMOTE_BURST);
+    for (int i = 4; i < 8; i++) relay_at(&r, &a[i], "z", 260);  /* a place a quarter of a second */
+    ASSERT_EQ(r.p->fb->protect.n, 8u);
+    ASSERT_EQ(r.p->fb->probation.n + r.p->fb->protect.n, 16u);
+    rig_stop(&r);
+}
+
+/* A flow sent back to probation goes where its last datagram puts it, not
+ * ahead of newer ones: the quiet ones are closed from the tail, and it must go
+ * AWG_FALLBACK_IDLE after its own last datagram. */
+static void test_a_flow_sent_back_to_probation_closes_on_time(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 8, 10), 0);                     /* ten seconds of silence, six may be protected */
+    cliaddr_t a[6], b = fake_addr(15100), c = fake_addr(15101);
+    for (int i = 0; i < 6; i++) {
+        a[i] = fake_addr((uint16_t)(15110 + i));
+        relay_at(&r, &a[i], "x", 1);
+    }
+    relay_at(&r, &c, "x", 1);
+    r.now += 1100;
+    for (int i = 0; i < 6; i++) relay_at(&r, &a[i], "y", 300);  /* promoted in this order */
+    const uint64_t a0_last = find_flow(&r, &a[0])->last_ms;
+    relay_at(&r, &b, "x", 1000);                            /* newer than a[0]'s last datagram, still on probation */
+    relay_at(&r, &b, "y", 100);
+    relay_at(&r, &c, "y", 300);                             /* promoted: a[0], quiet for longest, makes room */
+    ASSERT_EQ(flow_state(&r, &c), FB_PROTECTED);
+    ASSERT_EQ(flow_state(&r, &a[0]), FB_PROBATION);
+    ASSERT_EQ(flow_state(&r, &b), FB_PROBATION);
+    const awg_fb_t *fb = r.p->fb;
+    ASSERT(cliaddr_eq(&fb->flows[fb->probation.tail - 1].src, &a[0]));   /* behind b */
+    ASSERT(cliaddr_eq(&fb->flows[fb->probation.head - 1].src, &b));
+
+    idle_for(&r, a0_last + 10000 + 50 - r.now);             /* ten seconds after ITS last datagram */
+    ASSERT_EQ(flow_state(&r, &a[0]), 0);
+    ASSERT_EQ(flow_state(&r, &b), FB_PROBATION);
+    rig_stop(&r);
+}
+
+/* The review's case again, with sources that send twice: about twenty new
+ * sources a second, each saying a second thing 1.1 s after its first, against a
+ * protected flow that gets a keepalive every 25 s. 192 places at four a second
+ * last longer than that, so the flow is never the one quiet for longest. */
+static void test_a_flood_that_sends_twice_cannot_turn_the_protected_list_over_between_keepalives(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 256, 600), 0);                  /* 192 may be protected */
+    cliaddr_t chain = fake_addr(16000);
+    relay_at(&r, &chain, "client of B", 0);
+    relay_at(&r, &chain, "handshake", 1100);
+    ASSERT_EQ(flow_state(&r, &chain), FB_PROTECTED);
+    const uint64_t born = find_flow(&r, &chain)->born_ms;
+    uint64_t t = 0, next_keepalive = 25000;
+    for (int i = 0; i < 2400; i++) {                        /* two minutes, 50 ms a step */
+        cliaddr_t spoof = fake_ip(0x0B000000u + (uint32_t)i, (uint16_t)(20000 + i % 20000));
+        relay_at(&r, &spoof, "x", 25);
+        if (i >= 22) {                                      /* the one from 22 steps ago speaks again */
+            cliaddr_t again = fake_ip(0x0B000000u + (uint32_t)(i - 22), (uint16_t)(20000 + (i - 22) % 20000));
+            relay_at(&r, &again, "x", 25);
+        } else {
+            idle_for(&r, 25);
+        }
+        t += 50;
+        if (t >= next_keepalive) {
+            relay_at(&r, &chain, "keepalive", 0);
+            next_keepalive += 25000;
+        }
+    }
+    const fb_flow_t *f = find_flow(&r, &chain);
+    ASSERT(f != NULL);
+    ASSERT_EQ(f->born_ms, born);                            /* opened once, never pushed out */
+    ASSERT_EQ(f->state, FB_PROTECTED);
+    fb_stats_t st;
+    fb_stats(r.p, &st);
+    ASSERT(st.evicted > 1000);                              /* and the flood did turn the table over */
+    ASSERT(r.p->fb->protect.n > 150);                       /* with places that were given, at four a second */
+    rig_stop(&r);
+}
+
 /* ---- the journal under a flood ---- */
 
 static int lines_with(FILE *f, const char *needle) {
@@ -1294,6 +1744,59 @@ static int lines_with(FILE *f, const char *needle) {
         if (strstr(line, needle)) n++;
     return n;
 }
+
+/* One line a second turns into one every minute while lines keep being held
+ * back (the log of a small router is a few hundred lines), and one line for
+ * every flow comes back with quiet traffic. */
+static void test_a_flood_logs_rarely_and_quiet_traffic_logs_every_flow(void) {
+    rig_t r;
+    ASSERT_EQ(rig_start(&r, 8, 600), 0);
+    FILE *cap = tmpfile();
+    ASSERT(cap != NULL);
+    const int saved = dup(2);
+    fflush(stderr);
+    dup2(fileno(cap), 2);
+    g_log_level = LOG_INFO;
+    for (int i = 0; i < 1800; i++) {                        /* ten minutes, three new sources a second */
+        cliaddr_t a = fake_ip(0x0D000000u + (uint32_t)i, 9000);
+        relay_at(&r, &a, "x", 333);
+    }
+    g_log_level = LOG_NONE;
+    dup2(saved, 2);
+    close(saved);
+    const int flood = lines_with(cap, "new flow from");
+    ASSERT(flood >= 5 && flood <= 16);                      /* it was 600 */
+    ASSERT(lines_with(cap, "more since the last line") >= 1);   /* what was held is counted */
+
+    /* A source every five seconds is no flood: after a few lines to come down
+     * from the long gap, a line each. */
+    rewind(cap);
+    ASSERT_EQ(ftruncate(fileno(cap), 0), 0);
+    idle_for(&r, 120000);                                   /* the flood is long gone */
+    const int saved2 = dup(2);
+    fflush(stderr);
+    dup2(fileno(cap), 2);
+    g_log_level = LOG_INFO;
+    for (int i = 0; i < 40; i++) {
+        cliaddr_t a = fake_ip(0x0E000000u + (uint32_t)i, 9000);
+        relay_at(&r, &a, "x", 5000);
+    }
+    const int settling = lines_with(cap, "new flow from");
+    ASSERT(settling >= 25);
+    rewind(cap);
+    ASSERT_EQ(ftruncate(fileno(cap), 0), 0);
+    for (int i = 40; i < 100; i++) {
+        cliaddr_t a = fake_ip(0x0E000000u + (uint32_t)i, 9000);
+        relay_at(&r, &a, "x", 5000);
+    }
+    g_log_level = LOG_NONE;
+    dup2(saved2, 2);
+    close(saved2);
+    ASSERT_EQ(lines_with(cap, "new flow from"), 60);
+    fclose(cap);
+    rig_stop(&r);
+}
+
 
 /* The limiter stamps the clock it was given. A stamp a millisecond ahead (the
  * old `now | 1`, on every even millisecond) made the age of a line from the
@@ -1409,6 +1912,20 @@ int main(void) {
     RUN_TEST(the_flows_may_hold_a_quarter_of_the_ephemeral_ports);
     RUN_TEST(ipv6_sources);
     RUN_TEST(server_init_indexes_are_remembered);
+    RUN_TEST(the_connection_id_of_an_answer_proves_that_a_source_hears_it);
+    RUN_TEST(sending_twice_is_no_proof_for_quic);
+    RUN_TEST(a_short_header_that_names_the_connection_id_proves_it_too);
+    RUN_TEST(what_a_spoofer_could_know_is_not_taken_for_a_connection_id);
+    RUN_TEST(only_ids_that_reached_the_source_are_learned);
+    RUN_TEST(speaking_again_does_not_release_quic_long_headers);
+    RUN_TEST(a_response_bigger_than_three_times_the_initiation_gets_through);
+    RUN_TEST(a_copy_of_an_initiation_is_the_clients_own_replay_until_wireguard_answers);
+    RUN_TEST(the_clients_replay_window_is_short);
+    RUN_TEST(a_source_is_a_client_when_its_transport_names_the_session_at_its_address);
+    RUN_TEST(promotions_are_metered);
+    RUN_TEST(a_flow_sent_back_to_probation_closes_on_time);
+    RUN_TEST(a_flood_that_sends_twice_cannot_turn_the_protected_list_over_between_keepalives);
+    RUN_TEST(a_flood_logs_rarely_and_quiet_traffic_logs_every_flow);
     RUN_TEST(a_burst_inside_one_turn_logs_one_line_whatever_the_clock_says);
     RUN_TEST(the_stamp_of_a_failed_lookup_is_the_clock_itself);
     TEST_MAIN_END();

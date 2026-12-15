@@ -260,6 +260,10 @@ typedef struct {
     uint64_t vol;             /* drawn volume that makes it due, 0 = none */
 } rot_sched_t;
 
+/* Normal mode: how many sender indexes of the client's handshake initiations
+ * are kept, see init_idx_note(). */
+#define AWG_INIT_IDX_N 4
+
 typedef struct {
     /* === Hot fields === */
     awg_config_t *cfg;              /* 8B */
@@ -270,7 +274,7 @@ typedef struct {
     _Atomic int has_client;         /* 4B */
     _Atomic int last_active;        /* 4B */
     _Atomic int last_remote_rx;     /* 4B — set when data received from remote (normal mode: that parsed as AmneziaWG) */
-    _Atomic int last_remote_resp;   /* 4B — normal mode: a handshake response (MAC1 checked with AWG_CLIENT_PUB) came */
+    _Atomic int last_remote_resp;   /* 4B — normal mode: a handshake response that answers one of the client's initiations came */
     _Atomic int client_init;        /* 4B — client sent a WG handshake init */
     _Atomic int he_reset;           /* 4B — drop the learned family on next dial */
     _Atomic int reconnect_needed;   /* 4B */
@@ -485,6 +489,12 @@ typedef struct {
     /* Server mode with AWG_FALLBACK: where datagrams that are not ours go.
      * NULL = off, and then nothing reads it but one test per batch. */
     struct awg_fb *fb;
+
+    /* Normal mode: the sender indexes of the client's last handshake
+     * initiations. The c2s thread reads them in the clear, as the local
+     * WireGuard wrote them, and is the only writer; the s2c thread reads. */
+    _Atomic uint32_t init_idx[AWG_INIT_IDX_N];
+    uint32_t init_idx_pos;
 } proxy_t;
 
 /* Session table operations */
@@ -756,7 +766,7 @@ typedef struct {
 typedef struct {
     int active;        /* a packet moved either way since the last tick */
     int rx;            /* the remote sent something that parses (reverse and server mode: anything) */
-    int resp;          /* a handshake response came; its MAC1 verified when AWG_CLIENT_PUB is set */
+    int resp;          /* a handshake response came that answers one of the client's initiations (response_answers_init) */
     int init;          /* the client sent a handshake initiation */
 } silence_in_t;
 
@@ -775,6 +785,30 @@ enum {
 
 /* One tick: what to do about it, as SIL_* flags. */
 unsigned silence_tick(silence_t *s, const silence_in_t *in, const silence_cfg_t *c);
+
+/* Normal mode: the sender index of a handshake initiation the client sent,
+ * remembered with the last AWG_INIT_IDX_N before it. WireGuard picks a new one
+ * for every initiation, retries included, and the response to it carries it as
+ * its receiver index. 0 is no index. c2s thread only. */
+void init_idx_note(proxy_t *p, uint32_t idx);
+
+/* Does this handshake response, as the local WireGuard will read it (type
+ * and sizes of plain WireGuard), answer one of those initiations? Its receiver
+ * index (bytes 8-11) is one of their sender indexes: the server we dialled
+ * wrote it in answer to ours, and no datagram a website says to a stranger can
+ * carry it (a chance of 2^-32 for each). mac1_proved is the other proof, the
+ * response's MAC1 verified against AWG_CLIENT_PUB, which fails when the hub does
+ * not rewrite that MAC1 for this client (its key is not in AWG_CLIENT_PUBS, or
+ * the hub holds someone else's AWG_CLIENT_PUB and H2 is not 2): either counts. */
+int response_answers_init(const proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n);
+
+/* The same proof for a datagram as it came off the wire (profile pr, header
+ * protection still on, ks as for awg_response_proved): does it have the size and
+ * type of a handshake response whose receiver index is one of those sender
+ * indexes? The transform then takes it for a response before a cookie reply or
+ * transport data it also looks like (resp_proved). Read-only. */
+int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
+                        awg_hp_ks_t *ks);
 
 /* Path MTU assumed until the kernel learns a smaller one from ICMP. */
 #define AWG_PATH_MTU 1500

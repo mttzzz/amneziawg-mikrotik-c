@@ -38,8 +38,17 @@
 #define FB_OPEN_RATE      300
 #define FB_OPEN_BURST_MIN 16
 /* Before a source has shown that it hears the answers, the backend may send it
- * this many times what it received from it (RFC 9000, 8.1). */
+ * this many times what it received from it (RFC 9000, 8.1), and never less
+ * than for FB_AMP_BASE bytes: the smallest datagram a QUIC client starts with
+ * (RFC 9000, 14.1), so that a handshake response of the next stage of a chain,
+ * with a big S2 or a trailer, is not held back for a client that sent no decoys. */
 #define FB_AMP_FACTOR     3
+#define FB_AMP_BASE       1200
+/* Flows move to the protected list at most this often (a burst of
+ * FB_PROMOTE_BURST): a source can ask for it blind by sending twice, and
+ * emptying the list of 192 flows must take longer than a client's keepalive. */
+#define FB_PROMOTE_RATE   4
+#define FB_PROMOTE_BURST  4
 /* The flows may hold this fraction of the ephemeral UDP ports, no more:
  * DNS lookups, the WireGuard leg's reconnects and every other process on the
  * host draw from the same range. */
@@ -93,16 +102,28 @@ void fb_known_note(proxy_t *p, const cliaddr_t *a, const session_entry_t *e);
 /* A datagram from a source that holds no session: is it ours? It is when,
  * under any stage of the chain, it is a handshake initiation whose MAC1
  * verifies and that is not a copy of one already accepted — such a copy is a
- * stranger's, whoever captured it — or when it names a session we hold by the
- * receiver index it carries (a client that moved), or the handshake our
- * WireGuard started. Whatever the proxy would have thrown away as junk is not.
- * Reads the datagram only. */
+ * stranger's, whoever captured it, with one exception: the client's own
+ * replay on its other address family, which comes within FB_HE_WINDOW_MS of
+ * the original and while our WireGuard has not answered it — or when it names
+ * a session we hold by the receiver index it carries (a client that moved), or
+ * the handshake our WireGuard started. Whatever the proxy would have thrown
+ * away as junk is not. Reads the datagram only. The _at form takes the clock
+ * (ms, CLOCK_MONOTONIC's); 0 reads it, and only when it is needed. */
 int fb_ours(proxy_t *p, const uint8_t *pkt, int n);
-/* An initiation was accepted: its MAC1 (16 bytes, as WireGuard wrote it) is
- * remembered, the last FB_SEEN_SLOTS of them. Whoever sends the same bytes
- * again is not ours, however its address looks. */
-void fb_init_note(proxy_t *p, const uint8_t *mac1);
+int fb_ours_at(proxy_t *p, const uint8_t *pkt, int n, uint64_t now);
+/* An initiation was accepted: its MAC1 (16 bytes, as WireGuard wrote it) and
+ * sender index are remembered, the last FB_SEEN_SLOTS of them. Returns 1 when
+ * it is new, 0 when the same bytes were accepted before (that one is not noted
+ * again, nor is its time moved): the source of such a copy is not made a client
+ * by it. Whoever sends the same bytes again is not ours, however its address
+ * looks. */
+int fb_init_note(proxy_t *p, const uint8_t *mac1, uint32_t sidx);
+int fb_init_note_at(proxy_t *p, const uint8_t *mac1, uint32_t sidx, uint64_t now);
 int fb_init_seen(const proxy_t *p, const uint8_t *mac1);
+/* A datagram of a source that is no client yet named our session sidx, and
+ * that session sits at the source's address (a copy of its initiation moved it
+ * there): the source is the client. */
+void fb_known_note_session(proxy_t *p, const cliaddr_t *a, uint32_t sidx);
 /* Copy a datagram from a stranger to the thread. Dropped when the ring is full. */
 void fb_relay(proxy_t *p, const cliaddr_t *src, const uint8_t *pkt, int n);
 /* End of a batch: wake the thread if the ring got something. */

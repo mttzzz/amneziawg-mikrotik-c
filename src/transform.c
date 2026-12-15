@@ -490,6 +490,25 @@ int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
            rt_mac1_proves(cfg, pr, pkt, pr->s2, WG_RESP_SIZE, 60);
 }
 
+int awg_response_receiver(const awg_config_t *cfg, const awg_profile_t *pr,
+                          const uint8_t *pkt, int n, awg_hp_ks_t *ks, uint32_t *rcv) {
+    if (!(n == pr->resp_total || (pr->rt && n > pr->resp_total))) return 0;
+    uint32_t type_mask = 0, rcv_mask = 0;
+    awg_hp_ks_t local;
+    if (pr->hp_on) {
+        if (n < AWG_HP_MIN_PADDING) return 0;
+        if (!ks) { local.valid = 0; ks = &local; }
+        /* The message is XOR'd with the keystream from its first byte: the
+         * type with bytes 0-3 of it, the receiver index (bytes 8-11) with 8-11. */
+        const uint8_t *kstream = hp_recv_ks(cfg, pkt, ks);
+        type_mask = read32_le(kstream);
+        rcv_mask = read32_le(kstream + 8);
+    }
+    if (!hrange_contains(&pr->h2, read32_le(pkt + pr->s2) ^ type_mask)) return 0;
+    *rcv = read32_le(pkt + pr->s2 + 8) ^ rcv_mask;
+    return 1;
+}
+
 /* Sizes and ranges as transform_inbound_profile() reads them, but nothing is
  * written and nothing is passed on: this only answers what the datagram could
  * be. An initiation counts when its MAC1 verifies — the receiver's own test
@@ -516,8 +535,10 @@ void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
 #define PROBE_FIELD(off, j) (read32_le(buf + (off) + (j)) ^ (kstream ? read32_le(kstream + (j)) : 0))
 
     if ((n == pr->init_total || (pr->rt && n > pr->init_total)) &&
-        hrange_contains(&pr->h1, read32_le(buf + pr->s1) ^ type_mask))
+        hrange_contains(&pr->h1, read32_le(buf + pr->s1) ^ type_mask)) {
         out->init = init_mac1_ok(cfg, pr, buf, out->mac1);
+        if (out->init) out->sidx = PROBE_FIELD(pr->s1, 4);
+    }
 
     if (n >= pr->s4 + WG_TRANSPORT_MIN &&
         hrange_contains(&pr->h4, read32_le(buf + pr->s4) ^ type_mask))
@@ -536,7 +557,7 @@ void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
 __attribute__((hot))
 uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
                                    const awg_profile_t *pr, awg_hp_ks_t *ks,
-                                   int *out_len) {
+                                   int resp_proved, int *out_len) {
     if (n < 4) return NULL;
 
     /* Fast path: identity transform (never taken when hp is on — h4_noop
@@ -581,7 +602,7 @@ uint8_t *transform_inbound_profile(uint8_t *buf, int n, const awg_config_t *cfg,
     if (n == pr->resp_total || (pr->rt && n > pr->resp_total)) {
         uint32_t h = read32_le(buf + pr->s2) ^ type_mask;
         if (hrange_contains(&pr->h2, h)) {
-            if (!prove || rt_mac1_proves(cfg, pr, buf, pr->s2, WG_RESP_SIZE, 60))
+            if (resp_proved || !prove || rt_mac1_proves(cfg, pr, buf, pr->s2, WG_RESP_SIZE, 60))
                 goto is_resp;
             maybe_resp = 1;
         }
@@ -634,7 +655,7 @@ is_resp:
 __attribute__((hot))
 uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *out_len) {
     return transform_inbound_profile(buf, n, cfg, config_active_profile(cfg),
-                                     NULL, out_len);
+                                     NULL, 0, out_len);
 }
 
 int generate_junk(const awg_config_t *cfg, uint64_t seed, int *sizes) {
