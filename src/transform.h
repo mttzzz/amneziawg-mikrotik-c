@@ -207,6 +207,12 @@ typedef struct {
     int active_profile;        /* index currently mirrored into the flat fields */
     int max_s4;                /* max S4 across profiles — sizes buffer headroom */
     int fb_after;              /* initiator: seconds of remote silence before probing the next profile */
+
+    /* Server mode: where datagrams that are not AmneziaWG go (AWG_FALLBACK,
+     * "host:port"), NULL = nowhere, they are dropped as before. */
+    const char *fallback;
+    int fallback_max;          /* AWG_FALLBACK_MAX: foreign flows kept at once */
+    int fallback_idle;         /* AWG_FALLBACK_IDLE: seconds of silence before a flow closes */
 } awg_config_t;
 
 #define AWG_MODE_NORMAL  0
@@ -289,6 +295,21 @@ uint8_t *transform_inbound(uint8_t *buf, int n, const awg_config_t *cfg, int *ou
  * Nothing in the packet is changed. */
 int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
                             const uint8_t *pkt, int n, uint32_t type_mask);
+
+/* What a datagram from a source with no session could be under one profile,
+ * for the server's fallback (AWG_FALLBACK). Read-only: the packet is not
+ * touched, so a datagram that turns out not to be ours can go on as it came. */
+typedef struct {
+    int init;           /* a handshake initiation whose MAC1 checks out */
+    int nridx;          /* receiver indexes found below */
+    uint32_t ridx[3];   /* ...of a transport packet, a cookie reply and a response,
+                         * as the sender's WireGuard wrote them (header protection
+                         * already taken off): the sessions a packet may belong to */
+} awg_probe_t;
+
+/* ks caches the header-protection keystream across the profiles of a chain. */
+void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
+                       const uint8_t *pkt, int n, awg_hp_ks_t *ks, awg_probe_t *out);
 
 /* Header-protection keystream block for a received packet (nonce = first 12
  * bytes). Cached in ks. */

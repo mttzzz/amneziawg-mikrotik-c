@@ -59,6 +59,8 @@ static inline int cliaddr_eq(const cliaddr_t *a, const cliaddr_t *b) {
            a->v4.sin_addr.s_addr == b->v4.sin_addr.s_addr;
 }
 
+struct awg_fb;   /* server fallback, see fallback.h */
+
 /* One batch as read, and the same batch ready to go out. addrs are filled
  * only where the leg needs them (unconnected socket, server mode). */
 typedef struct {
@@ -478,6 +480,10 @@ typedef struct {
     pthread_t t_tx[2];          /* sender threads (c2s, s2c), same reason */
     _Atomic int tx_up[2];       /* ...and whether each exists */
     _Atomic uint32_t wg_probe_since; /* listen socket connected for that probe, since (s); 0 = no */
+
+    /* Server mode with AWG_FALLBACK: where datagrams that are not ours go.
+     * NULL = off, and then nothing reads it but one test per batch. */
+    struct awg_fb *fb;
 } proxy_t;
 
 /* Session table operations */
