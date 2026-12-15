@@ -1,7 +1,10 @@
-#include "fallback.h"
+#include "fallback_priv.h"
+#include "blake2s.h"
 #include "log.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,115 +15,7 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-
-/* Datagrams in flight from the c2s thread to this one. A power of two. When it
- * is full the newest foreign datagram is dropped, which for a stranger is what a
- * busy network does anyway; the tunnel never waits on it. */
-#define FB_RING_SLOTS     512
-#define FB_RING_MASK      (FB_RING_SLOTS - 1)
-/* Slots only a client turning up may take: its flow must hand over even when a
- * flood has filled the rest. */
-#define FB_RING_RESERVE   16
-#define FB_BATCH          32     /* datagrams per sendmmsg/recvmmsg */
-#define FB_RX_BUF         2048
-#define FB_READ_ROUNDS    4      /* batches taken from one flow per turn, so no flow starves the rest */
-#define FB_KNOWN_BITS     12
-#define FB_KNOWN_SIZE     (1u << FB_KNOWN_BITS)
-#define FB_KNOWN_WAYS     8
-#define FB_SRV_INIT_N     16
-/* A source that turned into a client has already sent whatever came before its
- * handshake, and the service may still be answering it: a QUIC server takes a
- * few milliseconds, more on a loaded router. Its flow stays open that long for
- * the answers and takes nothing more. */
-#define FB_HANDOVER_MS    1000
-#define FB_LOG_GAP_MS     1000   /* new-flow lines: about one a second, the rest counted */
-#define FB_SUMMARY_MS     300000u
-#define FB_RESOLVE_GAP_MS 5000   /* a name that did not resolve is tried again after this */
-#define FB_FD_RESERVE     64     /* descriptors the rest of the proxy needs */
-#define FB_FLOW_RCVBUF    (1 << 20)   /* what a backend's answers may queue while this thread is elsewhere */
-#define FB_EV_WAKE        0xFFFFFFFFu
-
-enum { FB_MSG_DATA = 1, FB_MSG_CLIENT = 2 };
-enum { FB_FREE = 0, FB_ACTIVE, FB_DRAINING };
-enum { FB_CLOSE_EVICT, FB_CLOSE_IDLE, FB_CLOSE_HANDOVER, FB_CLOSE_SHUTDOWN };
-
-typedef struct {
-    uint8_t kind;
-    uint16_t len;
-    cliaddr_t src;
-    uint8_t data[BUF_SIZE];
-} fb_msg_t;
-
-/* Source address -> the session slot that made it a client, +1. Validated
- * against the session itself on every lookup, so a session that went away
- * simply stops matching and nothing has to be removed. */
-typedef struct {
-    uint32_t hash;
-    uint16_t slot1;
-} fb_known_t;
-
-typedef struct {
-    cliaddr_t src;
-    int fd;
-    uint8_t state;
-    uint32_t hash;
-    uint32_t hnext;            /* same-bucket chain, flow index + 1 */
-    uint32_t prev, next;       /* active: LRU, most recent first; draining: oldest first; free: next */
-    uint64_t last_ms;          /* last datagram either way */
-    uint64_t drain_until;
-    uint64_t to_bytes, from_bytes;
-    uint32_t to_dgrams, from_dgrams;
-} fb_flow_t;
-
-typedef struct {
-    uint64_t at;
-    uint32_t suppressed;
-} fb_rl_t;
-
-struct awg_fb {
-    proxy_t *p;
-
-    struct sockaddr_storage be;
-    socklen_t be_len;
-    char be_host[256];
-    uint16_t be_port;
-    int be_ok;
-    uint64_t be_try_ms;
-
-    int max;
-    uint64_t idle_ms;
-
-    int epfd, efd;
-
-    /* c2s -> this thread. head is written by c2s alone, tail by this thread. */
-    fb_msg_t *ring;
-    _Atomic uint32_t head, tail;
-    uint32_t kick;                     /* c2s: something was pushed since the last kick */
-    _Atomic uint32_t ring_full;        /* c2s: datagrams that found the ring full */
-    fb_known_t known[FB_KNOWN_SIZE];   /* c2s only */
-    _Atomic uint32_t srv_init[FB_SRV_INIT_N];   /* s2c writes, c2s reads */
-
-    /* Everything below is this thread's alone. */
-    fb_flow_t *flows;
-    uint32_t *buckets;
-    uint32_t nbuckets;
-    uint32_t nflows;
-    uint32_t free_head;
-    uint32_t lru_head, lru_tail;
-    uint32_t dr_head, dr_tail;
-
-    fb_stats_t st, mark;
-    uint64_t mark_at, summary_at;
-    fb_rl_t rl_new, rl_client, rl_err;
-
-    struct mmsghdr bm[FB_BATCH];
-    struct iovec biov[FB_BATCH];
-    struct mmsghdr rm[FB_BATCH];
-    struct iovec riov[FB_BATCH];
-    uint8_t rbuf[FB_BATCH][FB_RX_BUF];
-};
-
-typedef struct awg_fb awg_fb_t;
+#include <sys/syscall.h>
 
 static uint64_t fb_now(void) {
     struct timespec ts;
@@ -175,6 +70,15 @@ static int fb_rl_ok(fb_rl_t *r, uint64_t now, uint32_t *held) {
     return 1;
 }
 
+static void fb_rl_flush(fb_rl_t *r, uint64_t now, const char *what) {
+    if (!r->suppressed || now - r->at < FB_LOG_GAP_MS) return;
+    char line[96];
+    snprintf(line, sizeof(line), "fallback: %u %s", (unsigned)r->suppressed, what);
+    log_info(line);
+    r->suppressed = 0;
+    r->at = now | 1;
+}
+
 /* ---- sources that are clients (c2s thread) ---- */
 
 int fb_known(const proxy_t *p, const cliaddr_t *a) {
@@ -204,6 +108,9 @@ static void fb_push_client(awg_fb_t *fb, const cliaddr_t *src) {
 }
 
 void fb_known_note(proxy_t *p, const cliaddr_t *a, const session_entry_t *e) {
+    /* The session can be gone by now: a pointer made from nothing would send
+     * the next lookup of this address far past the table. */
+    if (!e) return;
     awg_fb_t *fb = p->fb;
     uint32_t h = fb_hash(a);
     int was = fb_known(p, a);
@@ -223,6 +130,59 @@ void fb_known_note(proxy_t *p, const cliaddr_t *a, const session_entry_t *e) {
     put->hash = h;
     put->slot1 = (uint16_t)((e - p->sessions) + 1);
     if (!was) fb_push_client(fb, a);
+}
+
+/* ---- initiations already accepted (c2s thread) ----
+ *
+ * A valid initiation is no proof of anything but a copy of one that was
+ * captured: whoever sends it from a new address is not a client, and must not
+ * become one — that would aim the session at the sender, and make a website
+ * that answered it a moment ago fall silent for it. Each real initiation has a
+ * MAC1 of its own (a fresh ephemeral key and timestamp), so the last few
+ * thousand are kept, a ring with a hash chain over it. */
+
+static uint64_t seen_key(const uint8_t *mac1) {
+    uint64_t k;
+    memcpy(&k, mac1, sizeof(k));
+    return k ? k : 1;   /* 0 marks a free slot */
+}
+
+int fb_init_seen(const proxy_t *p, const uint8_t *mac1) {
+    const awg_fb_t *fb = p->fb;
+    const uint64_t k = seen_key(mac1);
+    for (uint32_t i = fb->seen_head[k & FB_SEEN_MASK]; i; i = fb->seen_next[i - 1])
+        if (fb->seen_key[i - 1] == k) return 1;
+    return 0;
+}
+
+void fb_init_note(proxy_t *p, const uint8_t *mac1) {
+    awg_fb_t *fb = p->fb;
+    if (fb_init_seen(p, mac1)) return;
+    const uint64_t k = seen_key(mac1);
+    const uint32_t slot = fb->seen_pos++ & FB_SEEN_MASK;
+    if (fb->seen_key[slot]) {   /* the oldest leaves its chain */
+        uint16_t *at = &fb->seen_head[fb->seen_key[slot] & FB_SEEN_MASK];
+        while (*at && *at != slot + 1) at = &fb->seen_next[*at - 1];
+        if (*at) *at = fb->seen_next[slot];
+    }
+    fb->seen_key[slot] = k;
+    fb->seen_next[slot] = fb->seen_head[k & FB_SEEN_MASK];
+    fb->seen_head[k & FB_SEEN_MASK] = (uint16_t)(slot + 1);
+}
+
+int fb_ours(proxy_t *p, const uint8_t *pkt, int n) {
+    const awg_config_t *cfg = p->cfg;
+    awg_hp_ks_t ks = { .valid = 0 };
+    awg_probe_t pb;
+    for (int k = 0; k < cfg->profile_count; k++) {
+        awg_probe_inbound(cfg, &cfg->profiles[k], pkt, n, &ks, &pb);
+        if (pb.init) return !fb_init_seen(p, pb.mac1);
+        for (int j = 0; j < pb.nridx; j++)
+            if (session_get_by_server_index(p, pb.ridx[j]) ||
+                fb_server_init_pending(p, pb.ridx[j]))
+                return 1;
+    }
+    return 0;
 }
 
 void fb_relay(proxy_t *p, const cliaddr_t *src, const uint8_t *pkt, int n) {
@@ -261,28 +221,6 @@ int fb_server_init_pending(const proxy_t *p, uint32_t index) {
 
 /* ---- the backend ---- */
 
-static int fb_resolve(awg_fb_t *fb, uint64_t now) {
-    if (fb->be_try_ms && now - fb->be_try_ms < FB_RESOLVE_GAP_MS) return 0;
-    fb->be_try_ms = now | 1;
-    char ps[12];
-    snprintf(ps, sizeof(ps), "%u", fb->be_port);
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    int rc = getaddrinfo(fb->be_host, ps, &hints, &res);
-    if (rc != 0 || !res) {
-        log_error3("fallback: cannot resolve ", fb->be_host, ", datagrams from strangers are dropped");
-        return 0;
-    }
-    memset(&fb->be, 0, sizeof(fb->be));
-    memcpy(&fb->be, res->ai_addr, res->ai_addrlen);
-    fb->be_len = res->ai_addrlen;
-    freeaddrinfo(res);
-    fb->be_ok = 1;
-    return 1;
-}
-
 /* An address of this host? Only a local one can be bound. */
 static int fb_is_local(const struct sockaddr_storage *a, socklen_t len) {
     int fd = socket(a->ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -295,22 +233,112 @@ static int fb_is_local(const struct sockaddr_storage *a, socklen_t len) {
     return local;
 }
 
-/* Would a datagram sent to the backend arrive at this very proxy? Every
- * stranger would then be relayed to itself again, a new flow each time. */
-static int fb_loops_to_listen(const awg_fb_t *fb) {
+/* Would a datagram sent to this backend arrive at this very proxy? Every
+ * stranger would then be relayed to itself again, a new flow each time. It
+ * takes the same address AND the same port: a hub on :39418 with its site on
+ * 127.0.0.1:443 is not a loop. */
+static int fb_loops_to_listen(const awg_fb_t *fb, const struct sockaddr_storage *be, socklen_t be_len) {
     const proxy_t *p = fb->p;
     if (ntohs(cliaddr_port(&p->listen_addr)) != fb->be_port) return 0;
-    const struct sockaddr_in *b4 = (const struct sockaddr_in *)&fb->be;
-    const struct sockaddr_in6 *b6 = (const struct sockaddr_in6 *)&fb->be;
+    const struct sockaddr_in *b4 = (const struct sockaddr_in *)be;
+    const struct sockaddr_in6 *b6 = (const struct sockaddr_in6 *)be;
     if (p->listen_family == AF_INET6) {
         if (IN6_IS_ADDR_UNSPECIFIED(&p->listen_addr.v6.sin6_addr))   /* both families come in */
-            return fb_is_local(&fb->be, fb->be_len);
-        return fb->be.ss_family == AF_INET6 &&
+            return fb_is_local(be, be_len);
+        return be->ss_family == AF_INET6 &&
                memcmp(&b6->sin6_addr, &p->listen_addr.v6.sin6_addr, sizeof(struct in6_addr)) == 0;
     }
     if (p->listen_addr.v4.sin_addr.s_addr == INADDR_ANY)
-        return fb->be.ss_family == AF_INET && fb_is_local(&fb->be, fb->be_len);
-    return fb->be.ss_family == AF_INET && b4->sin_addr.s_addr == p->listen_addr.v4.sin_addr.s_addr;
+        return be->ss_family == AF_INET && fb_is_local(be, be_len);
+    return be->ss_family == AF_INET && b4->sin_addr.s_addr == p->listen_addr.v4.sin_addr.s_addr;
+}
+
+enum { FB_RES_FAIL = 0, FB_RES_OK = 1, FB_RES_LOOP = 2 };
+
+/* The name, again or for the first time. Every success is checked against the
+ * proxy's own address, not just the first: a name that did not resolve at start
+ * (DNS not up yet on a booting router) can point back here when it does. */
+static int fb_resolve(awg_fb_t *fb, uint64_t now) {
+    if (fb->be_try_ms && now - fb->be_try_ms < FB_RESOLVE_GAP_MS) return FB_RES_FAIL;
+    fb->be_try_ms = now | 1;
+    char ps[12];
+    snprintf(ps, sizeof(ps), "%u", fb->be_port);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    int rc = getaddrinfo(fb->be_host, ps, &hints, &res);
+    if (rc != 0 || !res) {
+        log_error3("fallback: cannot resolve ", fb->be_host, ", datagrams from strangers are dropped");
+        return FB_RES_FAIL;
+    }
+    struct sockaddr_storage be;
+    memset(&be, 0, sizeof(be));
+    memcpy(&be, res->ai_addr, res->ai_addrlen);
+    socklen_t len = res->ai_addrlen;
+    freeaddrinfo(res);
+    if (fb_loops_to_listen(fb, &be, len)) return FB_RES_LOOP;
+    fb->be = be;
+    fb->be_len = len;
+    fb->be_ok = 1;
+    fb->perip = be.ss_family == AF_INET &&
+                (ntohl(((const struct sockaddr_in *)&be)->sin_addr.s_addr) >> 24) == 127;
+    return FB_RES_OK;
+}
+
+/* What the backend will see: told once it is known. */
+static void fb_say_target(const awg_fb_t *fb) {
+    char buf[INET6_ADDRSTRLEN + 8];
+    cliaddr_t be;
+    memset(&be, 0, sizeof(be));
+    memcpy(&be, &fb->be, fb->be_len < sizeof(be) ? fb->be_len : sizeof(be));
+    char mx[12], id[12];
+    const char *parts[] = { "fallback: strangers go to ", fb_addr_str(&be, buf, sizeof(buf)),
+        ", up to ", u32_to_str(mx, (unsigned)fb->max), " flows, closed after ",
+        u32_to_str(id, (unsigned)(fb->idle_ms / 1000)), " s of silence" };
+    log_infon(parts, 7);
+    if (fb->perip)
+        log_info("fallback: each source reaches it from a loopback address of its own");
+    else
+        log_info("fallback: it cannot tell the sources apart: its answers to a source are held "
+                 "to 3 times what the source sent, until the source speaks again");
+}
+
+/* How many ephemeral UDP ports the host has. */
+static int fb_ephemeral_ports(void) {
+    int lo = 0, hi = 0;
+    FILE *f = fopen("/proc/sys/net/ipv4/ip_local_port_range", "r");
+    if (f) {
+        if (fscanf(f, "%d %d", &lo, &hi) != 2) lo = hi = 0;
+        fclose(f);
+    }
+    return hi > lo ? hi - lo + 1 : 28232;   /* Linux's default range when unreadable */
+}
+
+int fb_clamp_max(int want, int ports) {
+    int cap = ports / FB_PORT_SHARE;
+    if (cap < 1) cap = 1;
+    return want < cap ? want : cap;
+}
+
+/* Key for the per-source loopback address: from urandom, as the proxy's own
+ * generators are, and not from anything an outsider could know. */
+static void fb_random(uint8_t *buf, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    size_t got = 0;
+    while (fd >= 0 && got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    if (fd >= 0) close(fd);
+    if (got < len) {   /* no urandom: unguessable enough to differ from process to process */
+        uint64_t s = (uint64_t)(uintptr_t)buf ^ (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32);
+        for (; got < len; got++) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            buf[got] = (uint8_t)(s >> 56);
+        }
+    }
 }
 
 int fb_init(proxy_t *p) {
@@ -327,10 +355,21 @@ int fb_init(proxy_t *p) {
         log_error("AWG_FALLBACK: expected host:port");
         goto fail;
     }
-    if (fb_resolve(fb, fb_now()) && fb_loops_to_listen(fb)) {
+    if (fb_resolve(fb, fb_now()) == FB_RES_LOOP) {
         log_error("AWG_FALLBACK points at this proxy's own listening address: "
                   "everything relayed would come straight back");
         goto fail;
+    }
+
+    /* A flow is a socket on an ephemeral port: the flows take a quarter of
+     * the range at most. */
+    int cap = fb_clamp_max(fb->max, fb_ephemeral_ports());
+    if (cap < fb->max) {
+        char a[12];
+        const char *parts[] = { "fallback: AWG_FALLBACK_MAX lowered to ", u32_to_str(a, (unsigned)cap),
+            ": a quarter of the ephemeral UDP ports is all the flows may hold" };
+        log_infon(parts, 3);
+        fb->max = cap;
     }
 
     /* A flow is a socket: make sure the descriptors are there. */
@@ -363,6 +402,10 @@ int fb_init(proxy_t *p) {
         fb->flows[i].next = i + 1 < fb->max ? (uint32_t)i + 2 : 0;
     }
     fb->free_head = 1;
+    fb->prot_cap = (uint32_t)fb->max * 3 / 4;
+    fb->burst = (uint32_t)fb->max / 4 < FB_OPEN_BURST_MIN ? FB_OPEN_BURST_MIN : (uint32_t)fb->max / 4;
+    fb->tok = (uint64_t)fb->burst * 1000u;
+    fb_random(fb->bind_key, sizeof(fb->bind_key));
 
     fb->epfd = epoll_create1(EPOLL_CLOEXEC);
     fb->efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -385,22 +428,12 @@ int fb_init(proxy_t *p) {
         fb->rm[i].msg_hdr.msg_iovlen = 1;
     }
     fb->mark_at = fb_now();
+    fb->tok_at = fb->mark_at;
     fb->summary_at = fb->mark_at + FB_SUMMARY_MS;
     p->fb = fb;
 
-    if (fb->be_ok) {
-        char buf[INET6_ADDRSTRLEN + 8];
-        cliaddr_t be;
-        memset(&be, 0, sizeof(be));
-        memcpy(&be, &fb->be, fb->be_len < sizeof(be) ? fb->be_len : sizeof(be));
-        char mx[12], id[12];
-        const char *parts[] = { "fallback: strangers go to ", fb_addr_str(&be, buf, sizeof(buf)),
-            ", up to ", u32_to_str(mx, (unsigned)fb->max), " flows, closed after ",
-            u32_to_str(id, (unsigned)(fb->idle_ms / 1000)), " s of silence" };
-        log_infon(parts, 7);
-    } else {
-        log_info2("fallback: strangers go to ", cfg->fallback);
-    }
+    if (fb->be_ok) fb_say_target(fb);
+    else log_info2("fallback: strangers go to ", cfg->fallback);
     return 0;
 
 fail:
@@ -413,28 +446,49 @@ fail:
     return -1;
 }
 
-/* ---- flows (this thread) ---- */
+/* ---- flows (this thread) ----
+ *
+ * Two lists of live flows, as in a segmented LRU. A flow starts on probation.
+ * It moves to the protected list once its source sends again, a second or more
+ * after the flow opened: a spoofed flood never does, a client that keeps a
+ * connection up always does. A newer source pushes out the flow quiet for
+ * longest ON PROBATION, and only when probation is empty the one quiet for
+ * longest among the protected: about eleven spoofed sources a second, enough to
+ * empty a plain LRU of 256 flows between two keepalives, cannot reach a flow
+ * that has been heard from twice. */
 
-static void list_unlink(awg_fb_t *fb, fb_flow_t *f, uint32_t *head, uint32_t *tail) {
-    if (f->prev) fb->flows[f->prev - 1].next = f->next; else *head = f->next;
-    if (f->next) fb->flows[f->next - 1].prev = f->prev; else *tail = f->prev;
-    f->prev = f->next = 0;
+static fb_list_t *list_of(awg_fb_t *fb, const fb_flow_t *f) {
+    switch (f->state) {
+    case FB_PROBATION: return &fb->probation;
+    case FB_PROTECTED: return &fb->protect;
+    case FB_DRAINING:  return &fb->draining;
+    default:           return NULL;
+    }
 }
 
-static void lru_push_front(awg_fb_t *fb, fb_flow_t *f) {
+static void list_unlink(awg_fb_t *fb, fb_list_t *l, fb_flow_t *f) {
+    if (f->prev) fb->flows[f->prev - 1].next = f->next; else l->head = f->next;
+    if (f->next) fb->flows[f->next - 1].prev = f->prev; else l->tail = f->prev;
+    f->prev = f->next = 0;
+    l->n--;
+}
+
+static void list_push_front(awg_fb_t *fb, fb_list_t *l, fb_flow_t *f) {
     uint32_t me = (uint32_t)(f - fb->flows) + 1;
     f->prev = 0;
-    f->next = fb->lru_head;
-    if (fb->lru_head) fb->flows[fb->lru_head - 1].prev = me; else fb->lru_tail = me;
-    fb->lru_head = me;
+    f->next = l->head;
+    if (l->head) fb->flows[l->head - 1].prev = me; else l->tail = me;
+    l->head = me;
+    l->n++;
 }
 
-static void dr_push_back(awg_fb_t *fb, fb_flow_t *f) {
+static void list_push_back(awg_fb_t *fb, fb_list_t *l, fb_flow_t *f) {
     uint32_t me = (uint32_t)(f - fb->flows) + 1;
     f->next = 0;
-    f->prev = fb->dr_tail;
-    if (fb->dr_tail) fb->flows[fb->dr_tail - 1].next = me; else fb->dr_head = me;
-    fb->dr_tail = me;
+    f->prev = l->tail;
+    if (l->tail) fb->flows[l->tail - 1].next = me; else l->head = me;
+    l->tail = me;
+    l->n++;
 }
 
 static fb_flow_t *flow_find(awg_fb_t *fb, const cliaddr_t *src, uint32_t h) {
@@ -453,21 +507,10 @@ static void hash_remove(awg_fb_t *fb, fb_flow_t *f) {
     f->hnext = 0;
 }
 
-static void flow_touch(awg_fb_t *fb, fb_flow_t *f, uint64_t now) {
-    f->last_ms = now;
-    if (f->state == FB_ACTIVE && fb->lru_head != (uint32_t)(f - fb->flows) + 1) {
-        list_unlink(fb, f, &fb->lru_head, &fb->lru_tail);
-        lru_push_front(fb, f);
-    }
-}
-
 static void flow_close(awg_fb_t *fb, fb_flow_t *f, int why, uint64_t now) {
-    if (f->state == FB_ACTIVE) {
-        hash_remove(fb, f);
-        list_unlink(fb, f, &fb->lru_head, &fb->lru_tail);
-    } else if (f->state == FB_DRAINING) {
-        list_unlink(fb, f, &fb->dr_head, &fb->dr_tail);
-    }
+    fb_list_t *l = list_of(fb, f);
+    if (f->state == FB_PROBATION || f->state == FB_PROTECTED) hash_remove(fb, f);
+    if (l) list_unlink(fb, l, f);
     if (why == FB_CLOSE_HANDOVER) {
         uint32_t held;
         if (g_log_level >= LOG_INFO && fb_rl_ok(&fb->rl_client, now, &held)) {
@@ -494,21 +537,123 @@ static void flow_close(awg_fb_t *fb, fb_flow_t *f, int why, uint64_t now) {
     fb->nflows--;
 }
 
-/* The slot a newer source takes: the flow quiet for longest, or, when every
- * one is still handing over, the one handing over longest. */
+/* A datagram went through the flow, from its source or from the backend. */
+static void flow_touch(awg_fb_t *fb, fb_flow_t *f, uint64_t now, int from_source) {
+    f->last_ms = now;
+    const uint32_t me = (uint32_t)(f - fb->flows) + 1;
+    if (f->state == FB_PROBATION) {
+        if (from_source && fb->prot_cap && now - f->born_ms >= FB_PROMOTE_MS) {
+            list_unlink(fb, &fb->probation, f);
+            if (fb->protect.n >= fb->prot_cap) {
+                /* Room is made by sending the protected flow quiet for longest
+                 * back to probation, to the front: it keeps a second chance. A
+                 * flow that is past its idle time is not worth one. */
+                fb_flow_t *t = &fb->flows[fb->protect.tail - 1];
+                if (now - t->last_ms >= fb->idle_ms) {
+                    flow_close(fb, t, FB_CLOSE_IDLE, now);
+                } else {
+                    list_unlink(fb, &fb->protect, t);
+                    t->state = FB_PROBATION;
+                    list_push_front(fb, &fb->probation, t);
+                }
+            }
+            f->state = FB_PROTECTED;
+            list_push_front(fb, &fb->protect, f);
+        } else if (fb->probation.head != me) {
+            list_unlink(fb, &fb->probation, f);
+            list_push_front(fb, &fb->probation, f);
+        }
+    } else if (f->state == FB_PROTECTED && fb->protect.head != me) {
+        list_unlink(fb, &fb->protect, f);
+        list_push_front(fb, &fb->protect, f);
+    }
+}
+
+/* The slot a newer source takes. A flow that is handing over goes first: its
+ * source is a client now, and what the backend still says to it is junk to the
+ * client's proxy. Then the flow on probation quiet for longest, and only when
+ * there is none the protected one quiet for longest. */
 static void flow_evict(awg_fb_t *fb, uint64_t now) {
-    uint32_t victim = fb->lru_tail ? fb->lru_tail : fb->dr_head;
+    uint32_t victim = fb->draining.head ? fb->draining.head
+                    : fb->probation.tail ? fb->probation.tail : fb->protect.tail;
     if (victim) flow_close(fb, &fb->flows[victim - 1], FB_CLOSE_EVICT, now);
+}
+
+/* New flows are metered: a token bucket of fb->burst flows that refills at
+ * FB_OPEN_RATE a second. Tokens are kept in thousandths, so a millisecond adds
+ * FB_OPEN_RATE of them. */
+static int bucket_take(awg_fb_t *fb, uint64_t now) {
+    if (now > fb->tok_at) {
+        const uint64_t cap = (uint64_t)fb->burst * 1000u;
+        uint64_t t = fb->tok + (now - fb->tok_at) * FB_OPEN_RATE;
+        fb->tok = t > cap ? cap : t;
+        fb->tok_at = now;
+    }
+    if (fb->tok < 1000u) return 0;
+    fb->tok -= 1000u;
+    return 1;
+}
+
+/* A backend on 127.0.0.0/8 can tell its sources apart if each comes from an
+ * address of its own: 127.x.y.z out of a keyed hash of the source's IP (not its
+ * port). Then what a QUIC server keeps per address — validation tokens, rate
+ * limits, logs — is kept per source again, and a token is no good for any other
+ * source. The key keeps an outsider from picking an address that lands on
+ * someone else's. */
+static int fb_bind_source(const awg_fb_t *fb, int fd, const cliaddr_t *src) {
+    uint8_t in[16], mac[16];
+    size_t len;
+    if (src->sa.sa_family == AF_INET6) {
+        memcpy(in, &src->v6.sin6_addr, 16);
+        len = 16;
+    } else {
+        memcpy(in, &src->v4.sin_addr, 4);
+        len = 4;
+    }
+    blake2s_128mac(fb->bind_key, in, len, mac);
+    uint32_t v = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
+    if (v == 0) v = 1;                 /* not 127.0.0.0 */
+    else if (v == 0xFFFFFFu) v = 0xFFFFFEu;   /* not 127.255.255.255 */
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(0x7F000000u | v);
+    return bind(fd, (struct sockaddr *)&a, sizeof(a));
 }
 
 static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
                             const uint8_t *first, int n, uint64_t now) {
     uint32_t held;
-    if (!fb->be_ok && !fb_resolve(fb, now)) return NULL;
+    if (!fb->be_ok) {
+        int r = fb_resolve(fb, now);
+        if (r == FB_RES_LOOP && !fb->loop_said) {
+            fb->loop_said = 1;
+            log_error("fallback: the backend's name now points at this proxy's own listening "
+                      "address: strangers are dropped");
+        }
+        if (r != FB_RES_OK) {
+            fb->st.dropped++;
+            return NULL;
+        }
+        fb_say_target(fb);
+    }
+    if (!bucket_take(fb, now)) {
+        fb->st.refused++;
+        fb->st.dropped++;
+        if (g_log_level >= LOG_INFO && fb_rl_ok(&fb->rl_refuse, now, &held)) {
+            char ab[INET6_ADDRSTRLEN + 8], line[160];
+            int k = snprintf(line, sizeof(line), "fallback: new flow from %s refused: more than %u a second",
+                             fb_addr_str(src, ab, sizeof(ab)), (unsigned)FB_OPEN_RATE);
+            if (held && k > 0 && (size_t)k < sizeof(line))
+                snprintf(line + k, sizeof(line) - (size_t)k, " (+%u more since the last line)", (unsigned)held);
+            log_info(line);
+        }
+        return NULL;
+    }
     if (fb->nflows >= (uint32_t)fb->max) flow_evict(fb, now);
 
     int fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (fd < 0 && (errno == EMFILE || errno == ENFILE) && (fb->lru_tail || fb->dr_head)) {
+    if (fd < 0 && (errno == EMFILE || errno == ENFILE) && (fb->probation.tail || fb->protect.tail || fb->draining.head)) {
         flow_evict(fb, now);
         fd = socket(fb->be.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     }
@@ -517,6 +662,16 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
         if (setsockopt(fd, SOL_SOCKET, SO_RCVBUFFORCE, &rb, sizeof(rb)) < 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rb, sizeof(rb));
     }
+    int own_addr = 0;
+    if (fd >= 0 && fb->perip) {
+        if (fb_bind_source(fb, fd, src) == 0) {
+            own_addr = 1;
+        } else if (!fb->bind_said) {
+            fb->bind_said = 1;
+            log_error2("fallback: cannot give a flow a loopback address of its own, "
+                       "its answers are held to 3 times what its source sent: ", strerror(errno));
+        }
+    }
     if (fd >= 0 && connect(fd, (struct sockaddr *)&fb->be, fb->be_len) < 0) {
         int e = errno;
         close(fd);
@@ -524,6 +679,7 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
         errno = e;
     }
     if (fd < 0) {
+        fb->st.dropped++;
         if (g_log_level >= LOG_ERROR && fb_rl_ok(&fb->rl_err, now, &held))
             log_error2("fallback: cannot open a flow to the backend: ", strerror(errno));
         return NULL;
@@ -535,12 +691,13 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
     memset(f, 0, sizeof(*f));
     f->src = *src;
     f->fd = fd;
-    f->state = FB_ACTIVE;
+    f->state = FB_PROBATION;
+    f->cap = !own_addr;
     f->hash = h;
-    f->last_ms = now;
+    f->born_ms = f->last_ms = now;
     f->hnext = fb->buckets[h & (fb->nbuckets - 1)];
     fb->buckets[h & (fb->nbuckets - 1)] = idx;
-    lru_push_front(fb, f);
+    list_push_front(fb, &fb->probation, f);
     fb->nflows++;
     fb->st.opened++;
 
@@ -568,10 +725,10 @@ static void flow_handover(awg_fb_t *fb, const cliaddr_t *src, uint64_t now) {
     fb_flow_t *f = flow_find(fb, src, fb_hash(src));
     if (!f) return;
     hash_remove(fb, f);
-    list_unlink(fb, f, &fb->lru_head, &fb->lru_tail);
+    list_unlink(fb, list_of(fb, f), f);
     f->state = FB_DRAINING;
     f->drain_until = now + FB_HANDOVER_MS;
-    dr_push_back(fb, f);
+    list_push_back(fb, &fb->draining, f);
 }
 
 /* ---- source -> backend ---- */
@@ -611,16 +768,15 @@ static void fb_drain_ring(awg_fb_t *fb, uint64_t now) {
             nb = 0;
             cur = NULL;
             f = flow_open(fb, &m->src, h, m->data, m->len, now);
-            if (!f) {
-                fb->st.dropped++;
-                continue;
-            }
+            if (!f) continue;
         } else if (f != cur) {
             fb_flush(fb, cur, nb);
             nb = 0;
         }
         cur = f;
-        flow_touch(fb, f, now);
+        flow_touch(fb, f, now, 1);
+        /* The source spoke again after an answer went to it: it hears us. */
+        if (f->answered) f->validated = 1;
         fb->biov[nb].iov_base = m->data;
         fb->biov[nb].iov_len = m->len;
         if (++nb == FB_BATCH) {
@@ -647,20 +803,41 @@ static void fb_flow_read(awg_fb_t *fb, uint32_t idx, uint64_t now) {
         }
         int n = recvmmsg(f->fd, fb->rm, FB_BATCH, MSG_DONTWAIT, NULL);
         if (n <= 0) break;   /* EAGAIN, or the backend's ICMP refusal, which this read cleared */
+        int k = 0;
         for (int i = 0; i < n; i++) {
-            fb->riov[i].iov_len = fb->rm[i].msg_len;
-            fb->rm[i].msg_hdr.msg_name = &f->src;
-            fb->rm[i].msg_hdr.msg_namelen = cliaddr_len(&f->src);
+            struct mmsghdr *m = &fb->rm[i];
+            /* The flow counts what the backend said, the totals what reached the listening socket. */
+            f->from_bytes += m->msg_len;
+            f->from_dgrams++;
+            /* Longer than the buffer: only its head is here, and a head is not
+             * what the backend sent. */
+            if (m->msg_hdr.msg_flags & MSG_TRUNC) {
+                fb->st.dropped++;
+                continue;
+            }
+            /* A backend that cannot tell this source from the others (one
+             * address for all) may have been told, by a token some other source
+             * earned, that this one is verified. Until the source shows it hears
+             * us, it gets no more than a QUIC server would send itself. */
+            if (f->cap && !f->validated &&
+                f->sent_back + m->msg_len > (uint64_t)FB_AMP_FACTOR * f->to_bytes) {
+                fb->st.capped++;
+                fb->st.dropped++;
+                continue;
+            }
+            f->sent_back += m->msg_len;
+            fb->riov[i].iov_len = m->msg_len;
+            m->msg_hdr.msg_name = &f->src;
+            m->msg_hdr.msg_namelen = cliaddr_len(&f->src);
+            fb->sm[k++] = *m;
         }
-        int sent = sendmmsg(listen_fd, fb->rm, (unsigned)n, MSG_DONTWAIT | MSG_NOSIGNAL);
+        int sent = k ? sendmmsg(listen_fd, fb->sm, (unsigned)k, MSG_DONTWAIT | MSG_NOSIGNAL) : 0;
         if (sent < 0) sent = 0;
-        /* The flow counts what the backend said, the totals what reached the listening socket. */
-        for (int i = 0; i < n; i++) f->from_bytes += fb->rm[i].msg_len;
-        f->from_dgrams += (uint32_t)n;
-        for (int i = 0; i < sent; i++) fb->st.from_bytes += fb->rm[i].msg_len;
+        for (int i = 0; i < sent; i++) fb->st.from_bytes += fb->sm[i].msg_len;
         fb->st.from_dgrams += (uint64_t)sent;
-        fb->st.dropped += (uint64_t)(n - sent);
-        flow_touch(fb, f, now);
+        fb->st.dropped += (uint64_t)(k - sent);
+        if (sent > 0) f->answered = 1;
+        flow_touch(fb, f, now, 0);
         if (n < FB_BATCH) break;
     }
 }
@@ -677,7 +854,7 @@ static void fb_summary(awg_fb_t *fb, uint64_t now) {
         fb->mark_at = now;
         return;
     }
-    /* Two lines: RouterOS cuts a container's log line at 179 characters, name included. */
+    /* Short lines: RouterOS cuts a container's log line at 179 characters, name included. */
     if (g_log_level >= LOG_INFO) {
         char line[200];
         snprintf(line, sizeof(line),
@@ -687,43 +864,43 @@ static void fb_summary(awg_fb_t *fb, uint64_t now) {
                  (unsigned long long)(cur.evicted - m->evicted),
                  (unsigned long long)(cur.expired - m->expired));
         log_info(line);
-        int k = snprintf(line, sizeof(line),
-                         "fallback: to backend %llu datagrams %llu B, from backend %llu datagrams %llu B",
-                         (unsigned long long)(cur.to_dgrams - m->to_dgrams),
-                         (unsigned long long)(cur.to_bytes - m->to_bytes),
-                         (unsigned long long)(cur.from_dgrams - m->from_dgrams),
-                         (unsigned long long)(cur.from_bytes - m->from_bytes));
-        if (cur.dropped != m->dropped && k > 0 && (size_t)k < sizeof(line))
-            snprintf(line + k, sizeof(line) - (size_t)k, ", dropped %llu",
-                     (unsigned long long)(cur.dropped - m->dropped));
+        snprintf(line, sizeof(line),
+                 "fallback: to backend %llu datagrams %llu B, from backend %llu datagrams %llu B",
+                 (unsigned long long)(cur.to_dgrams - m->to_dgrams),
+                 (unsigned long long)(cur.to_bytes - m->to_bytes),
+                 (unsigned long long)(cur.from_dgrams - m->from_dgrams),
+                 (unsigned long long)(cur.from_bytes - m->from_bytes));
         log_info(line);
+        if (cur.dropped != m->dropped) {
+            int k = snprintf(line, sizeof(line), "fallback: dropped %llu datagrams",
+                             (unsigned long long)(cur.dropped - m->dropped));
+            if (cur.refused != m->refused && k > 0 && (size_t)k < sizeof(line))
+                k += snprintf(line + k, sizeof(line) - (size_t)k, ", %llu new flows refused (over %u a second)",
+                              (unsigned long long)(cur.refused - m->refused), (unsigned)FB_OPEN_RATE);
+            if (cur.capped != m->capped && k > 0 && (size_t)k < sizeof(line))
+                snprintf(line + k, sizeof(line) - (size_t)k, ", %llu answers held back (3x rule)",
+                         (unsigned long long)(cur.capped - m->capped));
+            log_info(line);
+        }
     }
     fb->mark = cur;
     fb->mark_at = now;
 }
 
-static void fb_tick(awg_fb_t *fb, uint64_t now) {
-    while (fb->dr_head && fb->flows[fb->dr_head - 1].drain_until <= now)
-        flow_close(fb, &fb->flows[fb->dr_head - 1], FB_CLOSE_HANDOVER, now);
-    while (fb->lru_tail && now - fb->flows[fb->lru_tail - 1].last_ms >= fb->idle_ms)
-        flow_close(fb, &fb->flows[fb->lru_tail - 1], FB_CLOSE_IDLE, now);
+static void expire_idle(awg_fb_t *fb, fb_list_t *l, uint64_t now) {
+    while (l->tail && now - fb->flows[l->tail - 1].last_ms >= fb->idle_ms)
+        flow_close(fb, &fb->flows[l->tail - 1], FB_CLOSE_IDLE, now);
+}
 
-    if (fb->rl_new.suppressed && now - fb->rl_new.at >= FB_LOG_GAP_MS) {
-        char line[96];
-        snprintf(line, sizeof(line), "fallback: %u more new flows since the last line",
-                 (unsigned)fb->rl_new.suppressed);
-        log_info(line);
-        fb->rl_new.suppressed = 0;
-        fb->rl_new.at = now | 1;
-    }
-    if (fb->rl_client.suppressed && now - fb->rl_client.at >= FB_LOG_GAP_MS) {
-        char line[96];
-        snprintf(line, sizeof(line), "fallback: %u more sources became clients since the last line",
-                 (unsigned)fb->rl_client.suppressed);
-        log_info(line);
-        fb->rl_client.suppressed = 0;
-        fb->rl_client.at = now | 1;
-    }
+static void fb_tick(awg_fb_t *fb, uint64_t now) {
+    while (fb->draining.head && fb->flows[fb->draining.head - 1].drain_until <= now)
+        flow_close(fb, &fb->flows[fb->draining.head - 1], FB_CLOSE_HANDOVER, now);
+    expire_idle(fb, &fb->probation, now);
+    expire_idle(fb, &fb->protect, now);
+
+    fb_rl_flush(&fb->rl_new, now, "more new flows since the last line");
+    fb_rl_flush(&fb->rl_client, now, "more sources became clients since the last line");
+    fb_rl_flush(&fb->rl_refuse, now, "more new flows refused since the last line");
     if (now >= fb->summary_at) {
         fb_summary(fb, now);
         fb->summary_at = now + FB_SUMMARY_MS;
@@ -733,13 +910,15 @@ static void fb_tick(awg_fb_t *fb, uint64_t now) {
 /* Milliseconds until something is due. */
 static int fb_timeout(const awg_fb_t *fb, uint64_t now) {
     uint64_t at = fb->summary_at;
-    if (fb->dr_head && fb->flows[fb->dr_head - 1].drain_until < at)
-        at = fb->flows[fb->dr_head - 1].drain_until;
-    if (fb->lru_tail && fb->flows[fb->lru_tail - 1].last_ms + fb->idle_ms < at)
-        at = fb->flows[fb->lru_tail - 1].last_ms + fb->idle_ms;
-    if (fb->rl_new.suppressed && fb->rl_new.at + FB_LOG_GAP_MS < at) at = fb->rl_new.at + FB_LOG_GAP_MS;
-    if (fb->rl_client.suppressed && fb->rl_client.at + FB_LOG_GAP_MS < at)
-        at = fb->rl_client.at + FB_LOG_GAP_MS;
+    if (fb->draining.head && fb->flows[fb->draining.head - 1].drain_until < at)
+        at = fb->flows[fb->draining.head - 1].drain_until;
+    if (fb->probation.tail && fb->flows[fb->probation.tail - 1].last_ms + fb->idle_ms < at)
+        at = fb->flows[fb->probation.tail - 1].last_ms + fb->idle_ms;
+    if (fb->protect.tail && fb->flows[fb->protect.tail - 1].last_ms + fb->idle_ms < at)
+        at = fb->flows[fb->protect.tail - 1].last_ms + fb->idle_ms;
+    const fb_rl_t *rl[] = { &fb->rl_new, &fb->rl_client, &fb->rl_refuse };
+    for (int i = 0; i < 3; i++)
+        if (rl[i]->suppressed && rl[i]->at + FB_LOG_GAP_MS < at) at = rl[i]->at + FB_LOG_GAP_MS;
     /* +1: the wait is cut to whole milliseconds, and waking a hair early would find nothing due. */
     return at <= now ? 0 : (int)(at - now >= 60000 ? 60000 : at - now + 1);
 }
@@ -751,13 +930,14 @@ void fb_stats(proxy_t *p, fb_stats_t *out) {
     out->dropped += atomic_load_explicit(&fb->ring_full, memory_order_relaxed);
 }
 
-void fb_step(proxy_t *p, int timeout_ms) {
-    awg_fb_t *fb = p->fb;
+/* now_arg is the caller's clock, or 0 for the real one. */
+static void fb_turn(awg_fb_t *fb, int timeout_ms, uint64_t now_arg) {
     struct epoll_event evs[32];
-    int t = fb_timeout(fb, fb_now());
+    uint64_t now = now_arg ? now_arg : fb_now();
+    int t = fb_timeout(fb, now);
     if (timeout_ms >= 0 && timeout_ms < t) t = timeout_ms;
     int nev = epoll_wait(fb->epfd, evs, 32, t);
-    uint64_t now = fb_now();
+    if (!now_arg) now = fb_now();
     for (int i = 0; i < nev; i++) {
         if (evs[i].data.u32 == FB_EV_WAKE) {
             uint64_t v;
@@ -771,8 +951,38 @@ void fb_step(proxy_t *p, int timeout_ms) {
     fb_tick(fb, now);
 }
 
+void fb_step(proxy_t *p, int timeout_ms) {
+    fb_turn(p->fb, timeout_ms, 0);
+}
+
+void fb_step_at(proxy_t *p, int timeout_ms, uint64_t now) {
+    fb_turn(p->fb, timeout_ms, now ? now : 1);
+}
+
+/* Strangers come after the tunnel: the thread runs at a low priority (no
+ * capability needed to lower it) and, where the tunnel's threads are pinned to
+ * cores, off those cores. */
+static void fb_thread_setup(const awg_fb_t *fb) {
+    const awg_config_t *cfg = fb->p->cfg;
+    if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), FB_NICE) < 0)
+        log_debug("fallback: cannot lower the thread's priority");
+    cpu_set_t all, rest;
+    if (sched_getaffinity(0, sizeof(all), &all) != 0) return;
+    rest = all;
+    const int pinned[] = { cfg->cpu_c2s, cfg->cpu_s2c,
+                           cfg->tx_on[0] > 0 ? cfg->cpu_tx[0] : -1,
+                           cfg->tx_on[1] > 0 ? cfg->cpu_tx[1] : -1 };
+    for (size_t i = 0; i < sizeof(pinned) / sizeof(pinned[0]); i++)
+        if (pinned[i] >= 0 && pinned[i] < CPU_SETSIZE) CPU_CLR(pinned[i], &rest);
+    /* Nothing left (every core is pinned): it shares, at its low priority. */
+    if (CPU_COUNT(&rest) > 0 && !CPU_EQUAL(&rest, &all) &&
+        sched_setaffinity(0, sizeof(rest), &rest) == 0)
+        log_debug("fallback: thread kept off the cores the tunnel is pinned to");
+}
+
 void *fb_thread(void *arg) {
     proxy_t *p = (proxy_t *)arg;
+    fb_thread_setup(p->fb);
     while (!atomic_load_explicit(&p->stopped, memory_order_relaxed))
         fb_step(p, -1);
     return NULL;

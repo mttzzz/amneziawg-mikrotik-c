@@ -301,6 +301,10 @@ int awg_rt_proved_handshake(const awg_config_t *cfg, const awg_profile_t *pr,
  * touched, so a datagram that turns out not to be ours can go on as it came. */
 typedef struct {
     int init;           /* a handshake initiation whose MAC1 checks out */
+    uint8_t mac1[16];   /* ...and its MAC1 as the transform writes it, after the type is put
+                         * back: unique to one real initiation (a fresh ephemeral key and
+                         * timestamp), and what a copy of it shares with the original. Set
+                         * with init */
     int nridx;          /* receiver indexes found below */
     uint32_t ridx[3];   /* ...of a transport packet, a cookie reply and a response,
                          * as the sender's WireGuard wrote them (header protection
@@ -310,6 +314,14 @@ typedef struct {
 /* ks caches the header-protection keystream across the profiles of a chain. */
 void awg_probe_inbound(const awg_config_t *cfg, const awg_profile_t *pr,
                        const uint8_t *pkt, int n, awg_hp_ks_t *ks, awg_probe_t *out);
+
+/* Normal mode: is this datagram from the remote a handshake response of the
+ * profile whose MAC1 verifies against the key of AWG_CLIENT_PUB? That is what
+ * only the server we dialled can send; nothing a website says to a stranger
+ * passes it. 0 without the key (nothing to prove with) and for everything else.
+ * Read-only, so the datagram can still be transformed after. */
+int awg_response_proved(const awg_config_t *cfg, const awg_profile_t *pr,
+                        const uint8_t *pkt, int n, awg_hp_ks_t *ks);
 
 /* Header-protection keystream block for a received packet (nonce = first 12
  * bytes). Cached in ks. */
