@@ -3269,6 +3269,11 @@ static void *c2s_thread_normal(void *arg) {
                     /* Every init, not just the first: this is what tells the
                      * watchdog the tunnel is trying to come up rather than
                      * merely sitting idle. */
+                    if (n >= 8) {
+                        uint32_t sidx;
+                        memcpy(&sidx, data + 4, 4);
+                        init_idx_note(p, sidx);
+                    }
                     atomic_store_explicit(&p->client_init, 1, memory_order_relaxed);
                     if (!atomic_exchange_explicit(&p->fe_init_seen, 1, memory_order_relaxed)) {
                         char nb[12];
@@ -3454,6 +3459,13 @@ static void *c2s_thread_reverse(void *arg) {
                             if (moved) {
                                 log_client_moved(&p->recv_c2s.addrs[i], &moved_said);
                                 if (fbp) fb_known_note(p, &p->recv_c2s.addrs[i], moved);
+                            } else if (fbp && !cliaddr_eq(&p->recv_c2s.addrs[i], &last_client)) {
+                                /* Ours without being known: a copy of the
+                                 * client's initiation moved its session here
+                                 * (Happy Eyeballs on a hub with both address
+                                 * families), and the copy did not make it a
+                                 * client. Its own transport does. */
+                                fb_known_note_session(p, &p->recv_c2s.addrs[i], sidx);
                             }
                         }
 
@@ -3473,7 +3485,7 @@ static void *c2s_thread_reverse(void *arg) {
             }
 
             int out_len;
-            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, &out_len);
+            uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, 0, &out_len);
             if (!out && multi) {
                 /* Backward compat: the peer may be on another stage of the
                  * chain (an old v1/v2 site talking to a v3 config). Walk the
@@ -3482,7 +3494,7 @@ static void *c2s_thread_reverse(void *arg) {
                 for (int k = 0; k < cfg->profile_count; k++) {
                     if (k == prof) continue;
                     out = transform_inbound_profile(pkt, n, cfg, &cfg->profiles[k],
-                                                    &ks, &out_len);
+                                                    &ks, 0, &out_len);
                     if (!out) continue;
                     prof = k;
                     pr = &cfg->profiles[k];
@@ -3516,11 +3528,14 @@ static void *c2s_thread_reverse(void *arg) {
                         session_set_server_index(p, e, sidx);
                     }
                     if (multi) profile_remember(p, &p->recv_c2s.addrs[i], prof);
-                    if (fbp) {
+                    /* A byte-exact copy of an accepted initiation is not a
+                     * client's, however it got here (fb_ours lets one through
+                     * only as the client's own replay on its other address
+                     * family, while WireGuard has not answered): it does not
+                     * make its source a client, and is remembered once. */
+                    if (fbp && (msg_type != WG_HANDSHAKE_INIT ||
+                                fb_init_note(p, out + 116, sender_idx)))
                         fb_known_note(p, &p->recv_c2s.addrs[i], e);
-                        /* A byte-exact copy of this initiation is never ours again. */
-                        if (msg_type == WG_HANDSHAKE_INIT) fb_init_note(p, out + 116);
-                    }
                     log_debug("c2s: server: recorded handshake sender_index");
                 }
             }
@@ -3573,7 +3588,8 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
                 h ^= mask;
             }
             if (hrange_contains(&cfg->h4, h) &&
-                !(cfg->rt && awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask))) {
+                !(cfg->rt && (awg_rt_proved_handshake(cfg, config_active_profile(cfg), pkt, n, mask) ||
+                              response_names_init(p, config_active_profile(cfg), pkt, n, &ks)))) {
                 if (kstream)
                     chacha20_xor_ks(pkt + s4, kstream, AWG_HP_TRANSPORT_HDR);
                 uint32_t wt = WG_TRANSPORT_DATA;
@@ -3596,8 +3612,13 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
     /* Only the server we dialled can make a response whose MAC1 verifies, and
      * the transform below rewrites that MAC1: so it is checked first. */
     const int proved = awg_response_proved(cfg, pr, pkt, n, &ks);
+    /* A hub that cannot make the MAC1 verify for this client still answers
+     * with a response that names the client's initiation; that settles what the
+     * datagram is before the lookalikes (a cookie reply, transport data) that
+     * wide H ranges with trailers make of a third of such responses. */
+    const int named = !proved && response_names_init(p, pr, pkt, n, &ks);
     int out_len;
-    uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, &out_len);
+    uint8_t *out = transform_inbound_profile(pkt, n, cfg, pr, &ks, proved || named, &out_len);
     if (!out) {
         log_debug("s2c: junk packet dropped");
         return 0;
@@ -3617,9 +3638,10 @@ static inline int process_s2c_pkt_normal(proxy_t *p, uint8_t *pkt, int n,
         const char *parts[] = { "s2c: handshake type=", type_str, " size=", u32_to_str(nb, out_len) };
         log_debugn(parts, 4);
     }
-    /* The answer to our initiation, for the watchdogs: with AWG_CLIENT_PUB
-     * set its MAC1 has to verify. Without the key, any response that parses. */
-    if (mtype == WG_HANDSHAKE_RESPONSE && (proved || !cfg->mac1key_in))
+    /* The answer to our initiation, for the watchdogs: a response that names
+     * one of the client's recent initiations, or whose MAC1 verifies with
+     * AWG_CLIENT_PUB. Nothing else that parses as a response is taken for one. */
+    if (mtype == WG_HANDSHAKE_RESPONSE && response_answers_init(p, proved, out, out_len))
         atomic_store_explicit(&p->last_remote_resp, 1, memory_order_relaxed);
     if (mtype == WG_HANDSHAKE_RESPONSE &&
         !atomic_exchange_explicit(&p->fe_resp_received, 1, memory_order_relaxed)) {
@@ -4397,6 +4419,32 @@ unsigned silence_tick(silence_t *s, const silence_in_t *in, const silence_cfg_t 
         s->unanswered = 0;
     }
     return act;
+}
+
+void init_idx_note(proxy_t *p, uint32_t idx) {
+    if (!idx) return;
+    atomic_store_explicit(&p->init_idx[p->init_idx_pos++ % AWG_INIT_IDX_N], idx, memory_order_release);
+}
+
+static int init_idx_has(const proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++)
+        if (atomic_load_explicit(&p->init_idx[i], memory_order_acquire) == rcv) return 1;
+    return 0;
+}
+
+int response_answers_init(const proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n) {
+    if (n != WG_RESP_SIZE) return 0;
+    if (mac1_proved) return 1;
+    uint32_t rcv;
+    memcpy(&rcv, wg_resp + 8, 4);
+    return init_idx_has(p, rcv);
+}
+
+int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
+                        awg_hp_ks_t *ks) {
+    uint32_t rcv;
+    return awg_response_receiver(p->cfg, pr, pkt, n, ks, &rcv) && init_idx_has(p, rcv);
 }
 
 int proxy_run(proxy_t *p) {

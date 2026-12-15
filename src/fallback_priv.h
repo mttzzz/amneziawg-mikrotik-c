@@ -32,7 +32,22 @@
 /* A source that sends again this long after its flow opened is more than a
  * probe, a scan or a spoofed flood: the flow moves to the protected list. */
 #define FB_PROMOTE_MS     1000
-#define FB_LOG_GAP_MS     1000   /* new-flow lines: about one a second, the rest counted */
+/* A copy of an accepted initiation that comes from another address while our
+ * WireGuard has not answered yet, and not longer than this after the original,
+ * is the client's own Happy Eyeballs replay on its other address family (the
+ * client proxy sends the same bytes on both until one answers). */
+#define FB_HE_WINDOW_MS   5000
+/* New-flow lines: about one a second, the rest counted. While lines keep being
+ * held back (a flood) the gap grows fourfold each time, up to FB_LOG_GAP_MAX,
+ * so that the log of a small router is not scrolled away in minutes. */
+#define FB_LOG_GAP_MS     1000
+#define FB_LOG_GAP_MAX    60000
+/* Connection IDs of QUIC: at most 20 bytes (RFC 9000, 17.2). A flow keeps the
+ * last FB_SCID_KEEP of the source IDs the backend gave its source; one shorter
+ * than FB_SCID_MIN is too easy to guess blind to prove anything. */
+#define FB_CID_MAX        20
+#define FB_SCID_KEEP      2
+#define FB_SCID_MIN       4
 #define FB_SUMMARY_MS     300000u
 #define FB_RESOLVE_GAP_MS 5000   /* a name that did not resolve is tried again after this */
 #define FB_FD_RESERVE     64     /* descriptors the rest of the proxy needs */
@@ -63,8 +78,12 @@ typedef struct {
     int fd;
     uint8_t state;             /* FB_FREE, FB_PROBATION, FB_PROTECTED, FB_DRAINING */
     uint8_t cap;               /* the backend cannot tell this source from the others: hold its answers to 3x what the source sent... */
-    uint8_t answered;          /* ...an answer has gone to the source */
-    uint8_t validated;         /* ...and the source spoke again after it: it hears us, the limit is lifted */
+    uint8_t answered;          /* ...an answer has gone to the source... */
+    uint8_t spoke;             /* ...and the source spoke again after it: lifts the limit for what is not QUIC */
+    uint8_t quic_ok;           /* ...a datagram of the source carried a connection ID the backend gave it: it hears us, lifts it for all */
+    uint8_t scid_n, scid_pos;
+    uint8_t scid_len[FB_SCID_KEEP];
+    uint8_t scid[FB_SCID_KEEP][FB_CID_MAX];   /* source IDs of the QUIC long headers that went to the source, newest last written */
     uint32_t hash;
     uint32_t hnext;            /* same-bucket chain, flow index + 1 */
     uint32_t prev, next;       /* on its list, flow index + 1; free: next only */
@@ -84,6 +103,7 @@ typedef struct {
 typedef struct {
     uint64_t at;
     uint32_t suppressed;
+    uint32_t gap;              /* ms between lines now; 0 = FB_LOG_GAP_MS */
 } fb_rl_t;
 
 struct awg_fb {
@@ -106,6 +126,7 @@ struct awg_fb {
 
     uint32_t burst;            /* new flows: bucket size in flows... */
     uint64_t tok, tok_at;      /* ...what it holds, in thousandths of a flow, and when it was filled */
+    uint64_t ptok, ptok_at;    /* the same for promotions to the protected list */
 
     int epfd, efd;
 
@@ -119,6 +140,8 @@ struct awg_fb {
     /* c2s only: initiations already accepted, a ring of FB_SEEN_SLOTS keys
      * with hash chains over it. */
     uint64_t seen_key[FB_SEEN_SLOTS];
+    uint32_t seen_sidx[FB_SEEN_SLOTS]; /* its sender index... */
+    uint32_t seen_at[FB_SEEN_SLOTS];   /* ...and when it was accepted (ms, the low 32 bits of the clock) */
     uint16_t seen_next[FB_SEEN_SLOTS]; /* slot + 1 of the next key of the bucket */
     uint16_t seen_head[FB_SEEN_SLOTS]; /* bucket -> slot + 1 */
     uint32_t seen_pos;
