@@ -184,6 +184,80 @@ On MikroTik:
 # Should show a recent handshake
 ```
 
+## A Real Site on the Same Port (`AWG_FALLBACK`)
+
+A hub on UDP 443 can also be a website. A server-mode proxy with `AWG_FALLBACK` hands every datagram that is not AmneziaWG to a real UDP service, for example the HTTP/3 listener of a site on the same host, and sends its answers back from the same port. A browser, a scanner or a DPI box that talks to the port gets that site, over real QUIC; WireGuard sees only authenticated AmneziaWG traffic.
+
+```
+                          ┌── a client with a session ────────────> WG server :51820
+ UDP 443 ─ awg-proxy ─────┤── a handshake initiation (valid MAC1) ─> becomes a client
+                          └── anything else ──────────────────────> AWG_FALLBACK (site, HTTP/3)
+```
+
+### How a datagram is told apart
+
+By its **source**, address and port:
+
+1. A source with a live session in the proxy's table is a client. Everything it sends is handled as without the fallback: a re-handshake's decoys (`I1`--`I5`) and junk from a known address are dropped, as before.
+2. Any other source is a client only while it speaks AmneziaWG:
+   - a **handshake initiation**: the right size and type, and its MAC1 verifies against `AWG_SERVER_PUB` (with wide `H` ranges and trailers a stranger's datagram passes size and type by chance, MAC1 it cannot). It becomes a client;
+   - a **packet that names a live session** by the receiver index it carries (transport, and the response or cookie reply to a handshake our WireGuard started), once the header protection is off. That is a client that moved, a phone that changed networks or a NAT that rebound: it speaks before it handshakes, and its session follows it to the new address, as it does without the fallback since 1.4.4. It never reaches the site.
+3. Everything else goes to the fallback.
+
+A datagram is only read before the decision, never changed: whatever goes to the site is byte for byte what arrived. For a client with a live session the decision is one comparison of its address with the previous datagram's.
+
+### What the site sees
+
+- **One UDP socket per source**, connected to `AWG_FALLBACK`; whatever the site sends on it goes back to that source from the listening socket (the same local port). The site sees the proxy's address and a port of its own for every client, not the client's address.
+- **`AWG_FALLBACK_MAX`** (default 256) bounds the sources served at once, and with them the sockets and the memory. A newer source takes the place of the one quiet for longest. **`AWG_FALLBACK_IDLE`** (default 60 s) closes a flow after that long without a datagram in either direction.
+- A flood of random datagrams from thousands of sources costs one copy per datagram in the tunnel's receive thread; the flows live in a thread of their own, and a full queue drops the newest strangers, never a client.
+- Datagrams longer than 1500 bytes are not relayed. Each flow asks for a 1 MiB receive buffer (the kernel clamps it to `net.core.rmem_max` without `CAP_NET_ADMIN`; behind a high-rate chain raise it).
+- The fallback costs about 1 MB of memory (the queue between the threads) and a few hundred bytes per flow.
+- A QUIC server answers a spoofed source like any source. Its own amplification limit (three times before the address is verified) applies; the proxy adds nothing.
+- After a restart the proxy's table is empty: a client that has not handshaked yet is a stranger until it does (its transport packets go to the site, and its replies cannot be routed either way). WireGuard starts the handshake itself within about 15 seconds of silence, and without the fallback the tunnel is down for as long.
+
+### A client's first datagrams
+
+A client sends its decoys and junk before every handshake. From a **known** address they are dropped, as before. From a **new** address (first start, a new NAT port) they reach the site, and a real QUIC server answers a Chrome-like `I1`/`I2`. Then the handshake initiation arrives, and the source becomes a client: its flow takes nothing more, but the site's answers to what already went still pass for a second. Behind Caddy, a Chrome snapshot of two 1250-byte Initials and three junk packets drew 8 datagrams, 6.3 KB; the journal says so for every such source (below). The client's proxy drops those answers as junk.
+
+### Journal (`info`)
+
+```
+INFO: fallback: strangers go to 127.0.0.1:443, up to 256 flows, closed after 60 s of silence
+INFO: fallback: new flow from 203.0.113.7:51234, 1252 B first datagram, QUIC v1 Initial
+INFO: fallback: 148 more new flows since the last line
+INFO: fallback: 10.60.0.2:43979 became a client; the backend answered its 5 datagrams (2939 B) with 8 datagrams, 6265 B
+INFO: fallback: last 300 s: 12 flows opened (3 open, 1 evicted, 8 closed quiet)
+INFO: fallback: to backend 340 datagrams 381000 B, from backend 512 datagrams 640000 B
+```
+
+A line per new flow, at most about one a second, the rest counted; whether the first datagram looks like a QUIC v1 Initial; a summary every 5 minutes when something moved, and at shutdown.
+
+### Chain: several inputs on one port
+
+Floating client addresses (a router behind CGNAT, phones) and several profiles on one UDP 443 are put together by pointing one proxy at another:
+
+```
+clients of A ─┐
+clients of B ─┴─> UDP 443 ─ proxy A (own profile) ── AWG_FALLBACK ──> proxy B (own profile, own AWG_REMOTE)
+strangers ─────────────────────────────────────────────────────────────── AWG_FALLBACK ──> the real site
+```
+
+- Proxy A's `AWG_FALLBACK` is proxy B's listening address, B's own `AWG_FALLBACK` the site. The profiles (`H1`--`H4`, `S1`--`S4`, header protection key) differ: for A a client of B is a stranger.
+- A client of B reaches B through A's port. In A's journal it looks like any stranger, the real strangers show at the last stage. B sees the client at the address of A's flow socket, and a new flow is a new address: B follows the client as it follows a roaming one. If A drops the flow (`AWG_FALLBACK_MAX` too small, a flood of strangers), the client's next packet opens a new flow, B takes it for a roaming packet, and the tunnel goes on without a handshake. Keep `AWG_FALLBACK_IDLE` above the client's `PersistentKeepalive`.
+
+### Checking
+
+```bash
+# the page, over HTTP/3, through the proxy
+curl --http3-only -k --resolve site.example:443:<hub-ip> https://site.example/
+
+# in the journal: a stranger's flow, and the clients are not there
+journalctl -u awg-proxy | grep fallback
+```
+
+Without `AWG_FALLBACK` the same request gets no answer, as before.
+
 ## Several Ports on the Hub
 
 A hub can take clients on a range of ports instead of one: client routers then draw a random port for every connection and move to another every 30–120 minutes on the fly. For a MikroTik hub that is the **"More server ports"** field in the configurator, for a hub on a VPS the `awg-ports.sh` script. How to switch it on, an existing hub included — [ports.md](ports.md#a-mikrotik-as-an-amneziawg-server-server-mode). The hub needs awg-proxy 1.4.4 or newer: an older one sent replies back to the old port, and every move on the clients fell back.
