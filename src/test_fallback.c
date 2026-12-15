@@ -1284,6 +1284,89 @@ static void test_an_answer_too_long_to_forward_whole_is_dropped(void) {
     rig_stop(&r);
 }
 
+/* ---- the journal under a flood ---- */
+
+static int lines_with(FILE *f, const char *needle) {
+    char line[512];
+    int n = 0;
+    rewind(f);
+    while (fgets(line, sizeof(line), f))
+        if (strstr(line, needle)) n++;
+    return n;
+}
+
+/* The limiter stamps the clock it was given. A stamp a millisecond ahead (the
+ * old `now | 1`, on every even millisecond) made the age of a line from the
+ * same turn wrap around, and a burst inside one turn wrote a line for every
+ * flow: a flood of random sources, which the thread takes in batches of
+ * hundreds, wrote thousands of lines a second. */
+static void test_a_burst_inside_one_turn_logs_one_line_whatever_the_clock_says(void) {
+    for (int parity = 0; parity < 2; parity++) {
+        rig_t r;
+        ASSERT_EQ(rig_start(&r, 64, 600), 0);
+        r.now = (mono_ms() & ~1ull) + 2 + (uint64_t)parity;   /* an even millisecond, then an odd one */
+        FILE *cap = tmpfile();
+        ASSERT(cap != NULL);
+        const int saved = dup(2);
+        fflush(stderr);
+        dup2(fileno(cap), 2);                               /* nothing is asserted while stderr is the capture */
+        g_log_level = LOG_INFO;
+        for (int i = 0; i < 40; i++) {                      /* 16 open, 24 are refused, all in one turn */
+            cliaddr_t a = fake_ip(0x0F000000u + (uint32_t)i, 9000);
+            fb_relay(r.p, &a, (const uint8_t *)"x", 1);
+        }
+        fb_kick(r.p);
+        fb_step_at(r.p, 0, r.now);
+        const int opened_lines = lines_with(cap, "first datagram");
+        const int refused_lines = lines_with(cap, "refused: more than");
+
+        /* A second later the thread tells what it held back, and a datagram in
+         * that very millisecond (turns come faster than that) is held back
+         * again: the stamp of the told line is the clock too. */
+        idle_for(&r, 1000);
+        const int told = lines_with(cap, "more new flows since the last line");
+        cliaddr_t late = fake_ip(0x0F100000u, 9000);
+        relay_at(&r, &late, "x", 0);
+        const int opened_lines_after = lines_with(cap, "first datagram");
+        g_log_level = LOG_NONE;
+        dup2(saved, 2);
+        close(saved);
+        fclose(cap);
+
+        fb_stats_t st;
+        fb_stats(r.p, &st);
+        ASSERT_EQ(st.opened, 17u);
+        ASSERT_EQ(st.refused, 24u);
+        ASSERT_EQ(opened_lines, 1);
+        ASSERT_EQ(refused_lines, 1);
+        ASSERT_EQ(told, 1);
+        ASSERT_EQ(opened_lines_after, 1);
+        rig_stop(&r);
+    }
+}
+
+/* The same stamp throttles the lookup of a name that did not resolve: it must
+ * be the clock itself, never ahead of it, or a turn on an even millisecond looks
+ * the name up again for every datagram in it. */
+static void test_the_stamp_of_a_failed_lookup_is_the_clock_itself(void) {
+    for (int parity = 0; parity < 2; parity++) {
+        rig_t r;
+        ASSERT_EQ(rig_start(&r, 8, 600), 0);
+        awg_fb_t *fb = r.p->fb;
+        fb->be_ok = 0;
+        fb->be_try_ms = 0;
+        fb->be_host[0] = '\0';                              /* a name that does not resolve, at once */
+        r.now = 7000000u + (uint64_t)parity;
+        cliaddr_t a = fake_addr(14100);
+        relay_at(&r, &a, "x", 0);
+        ASSERT_EQ(fb->be_try_ms, r.now);
+        fb_stats_t st;
+        fb_stats(r.p, &st);
+        ASSERT_EQ(st.dropped, 1u);
+        rig_stop(&r);
+    }
+}
+
 int main(void) {
     printf("=== fallback tests ===\n");
     RUN_TEST(probe_accepts_a_valid_initiation);
@@ -1326,5 +1409,7 @@ int main(void) {
     RUN_TEST(the_flows_may_hold_a_quarter_of_the_ephemeral_ports);
     RUN_TEST(ipv6_sources);
     RUN_TEST(server_init_indexes_are_remembered);
+    RUN_TEST(a_burst_inside_one_turn_logs_one_line_whatever_the_clock_says);
+    RUN_TEST(the_stamp_of_a_failed_lookup_is_the_clock_itself);
     TEST_MAIN_END();
 }

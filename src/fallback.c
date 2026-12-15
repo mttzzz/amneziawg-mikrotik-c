@@ -57,6 +57,16 @@ int fb_quic_initial(const uint8_t *b, int n) {
     return n >= 7 && (b[0] & 0xF0) == 0xC0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 1;
 }
 
+/* A clock value that is never 0, which marks "none yet". It must not be moved:
+ * `now | 1` is a millisecond ahead of the clock on every even one, and the age
+ * `now - at` of a stamp from the same millisecond then wraps around to a huge
+ * number, so the limiter below let every line of such a turn through (a flood,
+ * which the thread takes in batches of hundreds, wrote them by the thousand) and
+ * a name that failed to resolve was looked up again at once. */
+static uint64_t fb_nz(uint64_t t) {
+    return t ? t : 1;
+}
+
 /* One line a second at most; what it held back is counted and told with the
  * next line, or on its own once the second is up (fb_tick). */
 static int fb_rl_ok(fb_rl_t *r, uint64_t now, uint32_t *held) {
@@ -66,7 +76,7 @@ static int fb_rl_ok(fb_rl_t *r, uint64_t now, uint32_t *held) {
     }
     *held = r->suppressed;
     r->suppressed = 0;
-    r->at = now | 1;
+    r->at = fb_nz(now);
     return 1;
 }
 
@@ -76,7 +86,7 @@ static void fb_rl_flush(fb_rl_t *r, uint64_t now, const char *what) {
     snprintf(line, sizeof(line), "fallback: %u %s", (unsigned)r->suppressed, what);
     log_info(line);
     r->suppressed = 0;
-    r->at = now | 1;
+    r->at = fb_nz(now);
 }
 
 /* ---- sources that are clients (c2s thread) ---- */
@@ -260,7 +270,7 @@ enum { FB_RES_FAIL = 0, FB_RES_OK = 1, FB_RES_LOOP = 2 };
  * (DNS not up yet on a booting router) can point back here when it does. */
 static int fb_resolve(awg_fb_t *fb, uint64_t now) {
     if (fb->be_try_ms && now - fb->be_try_ms < FB_RESOLVE_GAP_MS) return FB_RES_FAIL;
-    fb->be_try_ms = now | 1;
+    fb->be_try_ms = fb_nz(now);
     char ps[12];
     snprintf(ps, sizeof(ps), "%u", fb->be_port);
     struct addrinfo hints, *res = NULL;
