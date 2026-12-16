@@ -28,6 +28,7 @@
 | `AWG_FALLBACK` | No | -- | `server` mode: `host:port` of a QUIC (HTTP/3) site, or of the next hub of a chain, that gets every datagram that is not AmneziaWG; not a UDP service of any other kind (DNS, say). Unset: such datagrams are dropped, as before |
 | `AWG_FALLBACK_MAX` | No | `256` | Sources the fallback serves at once, one UDP socket each (1..65535, and at most a quarter of the host's ephemeral UDP ports); past that the one quiet for longest is let go, a source not yet heard from twice before the others |
 | `AWG_FALLBACK_IDLE` | No | `60` | Seconds without a datagram either way before a fallback flow closes |
+| `AWG_FALLBACK_HUB` | No | `off` | `server` mode, with `AWG_FALLBACK`: `on` when the target is the next hub of a chain (another awg-proxy in `server` mode), not a site. Its answers then go back as they are, with no limit of 3 times; the last stage of the chain, the one that talks to the site, keeps that limit for each flow. Never on a hub whose target is a site or any other service |
 | `AWG_FB_H1`--`AWG_FB_H4` | No | -- | Fallback chain stage 1: message types. Enables the chain |
 | `AWG_FB_S1`, `AWG_FB_S2` | Yes** | -- | Init/response padding for stage 1 |
 | `AWG_FB_S3`, `AWG_FB_S4` | No | `0` | Cookie reply / transport padding for stage 1 |
@@ -240,12 +241,15 @@ In `reverse` and `server` modes, `AWG_REMOTE` points to the WireGuard server (no
 
 A source (address and port) that holds a live session is a client, and everything it sends is handled as always, its own decoys and junk before a re-handshake included. Any other source is a client only while it speaks AmneziaWG: a handshake initiation (its MAC1 must verify against `AWG_SERVER_PUB`, and it must not be a byte-for-byte copy of one already accepted: a copy is a stranger's), or a packet that names a live session by its receiver index, which is a client that moved to a new address. The rest is the fallback's. How the flows work, what the journal says, the limits and how to chain two proxies: [server mode](server-mode.md#a-real-site-on-the-same-port-awg_fallback).
 
+**`AWG_FALLBACK_HUB`** -- `on` on every hub whose `AWG_FALLBACK` is **another hub** (a chain of proxies on one UDP port; see [server mode](server-mode.md#chain-several-inputs-on-one-port)), and only there. For a hub in front, a client of the hub behind it is a stranger, and its tunnel is one flow of the proxy's table: without the flag the proxy would hold what the tunnel brings back to 3 times what the client sent (the rule for a site that is not on loopback), and a site's answers to the client's decoys, QUIC long headers, would teach the flow a connection ID that an AmneziaWG client never names. With the flag the target's answers go back as they are, and the last stage of the chain, the hub whose `AWG_FALLBACK` is the site, keeps the limit for each flow. So: the flag on every hub that has another hub behind it, **never on the one whose target is a site** (or any other service: nothing would hold the limit, and the port would be a reflector for spoofed sources); the site of the last stage not on loopback. Unset or `off`: as before. Without `AWG_FALLBACK` it is ignored, with a log line.
+
 ```
 AWG_LISTEN=203.0.113.7:443    # the hub's public address
 AWG_FALLBACK=127.0.0.1:443    # a site's HTTP/3 listener on the same host
 AWG_FALLBACK=172.17.0.3:443   # ...or a decoy site in a neighbouring container
 AWG_FALLBACK_MAX=256          # sources served at once (default)
 AWG_FALLBACK_IDLE=60          # seconds of silence before a flow closes (default)
+AWG_FALLBACK_HUB=off          # on only when the target is the next hub of a chain (default off)
 ```
 
 The target must not be this proxy: the same address AND the same port. With `AWG_LISTEN=:443` (every address) a site on `127.0.0.1:443` *is* the proxy's own port, and the proxy refuses to start (`AWG_FALLBACK points at this proxy's own listening address`): listen on the public address (`AWG_LISTEN=<public IP>:443`, as above), or put the site on another port or host. A hub on `AWG_LISTEN=:39418` with its site on `127.0.0.1:443` starts: the ports differ. A name that did not resolve at start is checked again when it does; if it then points at this proxy, nothing is relayed to it (one line in the log).

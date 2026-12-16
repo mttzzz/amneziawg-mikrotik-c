@@ -260,12 +260,18 @@ static int rig_start(rig_t *r, int max, int idle) {
     return rc;
 }
 
-/* A backend that cannot be told from the others by its address. */
-static int rig_start6(rig_t *r, int max, int idle) {
+/* A backend that cannot be told from the others by its address; hub: it is the
+ * next hub of a chain (AWG_FALLBACK_HUB). */
+static int rig_start6h(rig_t *r, int max, int idle, int hub) {
     if (rig_open(r, max, idle, 1) < 0) return -1;
+    r->cfg.fallback_hub = hub;
     int rc = fb_init(r->p);
     r->now = mono_ms();
     return rc;
+}
+
+static int rig_start6(rig_t *r, int max, int idle) {
+    return rig_start6h(r, max, idle, 0);
 }
 
 /* A hub as in the classification tests, with a fallback behind it. */
@@ -1322,8 +1328,8 @@ typedef struct {
     socklen_t fl;
 } conv_t;
 
-static int conv_start(conv_t *c) {
-    if (rig_start6(&c->r, 8, 600) != 0) {      /* no IPv6 loopback here */
+static int conv_start_as(conv_t *c, int hub) {
+    if (rig_start6h(&c->r, 8, 600, hub) != 0) {   /* no IPv6 loopback here */
         rig_abort(&c->r);
         return -1;
     }
@@ -1335,6 +1341,10 @@ static int conv_start(conv_t *c) {
     c->fl = sizeof(c->from);
     if (recvfrom(c->r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&c->from, &c->fl) != 1200) return -2;
     return 0;
+}
+
+static int conv_start(conv_t *c) {
+    return conv_start_as(c, 0);
 }
 
 static void conv_stop(conv_t *c) {
@@ -1953,6 +1963,53 @@ static void test_the_stamp_of_a_failed_lookup_is_the_clock_itself(void) {
     }
 }
 
+/* ---- the next hub of a chain (AWG_FALLBACK_HUB) ---- */
+
+/* The review's case. A client of the next hub is a stranger here and its tunnel
+ * is a flow: its decoys go through, the site behind the hub answers them with
+ * long headers (so the flow learns a connection ID that the client, which
+ * speaks AmneziaWG and not QUIC, never names), and then the downstream of its
+ * tunnel comes back through the same flow. Without the flag it is held to 3
+ * times what the client sent, and nothing of a download gets through. */
+static void test_without_the_flag_the_answers_of_a_hub_are_held_like_a_sites(void) {
+    conv_t c;
+    int rc = conv_start(&c);                               /* the client's decoy, 1200 B */
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200], tunnel[1400];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 3), 3);       /* the site's answers to it, through the hub */
+    memset(tunnel, 0x33, sizeof(tunnel));
+    ASSERT_EQ(conv_answers(&c, tunnel, 1400, 20), 0);      /* the tunnel's downstream: the limit is spent */
+    fb_stats_t st;
+    fb_stats(c.r.p, &st);
+    ASSERT_EQ(st.capped, 20u);
+    conv_stop(&c);
+}
+
+/* With the flag nothing is held: the hub behind holds the limit for each flow
+ * itself, and a stranger has one flow in every stage. */
+static void test_a_hub_behind_is_not_held_to_the_limit(void) {
+    conv_t c;
+    int rc = conv_start_as(&c, 1);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200], tunnel[1400];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 10), 10);
+    memset(tunnel, 0x33, sizeof(tunnel));
+    ASSERT_EQ(conv_answers(&c, tunnel, 1400, 50), 50);
+    fb_stats_t st;
+    fb_stats(c.r.p, &st);
+    ASSERT_EQ(st.capped, 0u);
+    ASSERT_EQ(st.dropped, 0u);
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    ASSERT(f != NULL);
+    ASSERT_EQ(f->cap, 0);
+    ASSERT_EQ(f->scid_n, 0);                               /* nothing was learned, nothing is waited for */
+    conv_stop(&c);
+}
+
 int main(void) {
     printf("=== fallback tests ===\n");
     RUN_TEST(probe_accepts_a_valid_initiation);
@@ -2013,5 +2070,7 @@ int main(void) {
     RUN_TEST(a_flood_logs_rarely_and_quiet_traffic_logs_every_flow);
     RUN_TEST(a_burst_inside_one_turn_logs_one_line_whatever_the_clock_says);
     RUN_TEST(the_stamp_of_a_failed_lookup_is_the_clock_itself);
+    RUN_TEST(without_the_flag_the_answers_of_a_hub_are_held_like_a_sites);
+    RUN_TEST(a_hub_behind_is_not_held_to_the_limit);
     TEST_MAIN_END();
 }

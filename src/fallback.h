@@ -40,8 +40,8 @@
 /* Before a source has shown that it hears the answers, the backend may send it
  * this many times what it received from it (RFC 9000, 8.1), and never less
  * than for FB_AMP_BASE bytes: the smallest datagram a QUIC client starts with
- * (RFC 9000, 14.1), so that a handshake response of the next stage of a chain,
- * with a big S2 or a trailer, is not held back for a client that sent no decoys. */
+ * (RFC 9000, 14.1). Not for the next hub of a chain (AWG_FALLBACK_HUB): that one
+ * holds the limit for each flow itself, and its answers are passed back as they are. */
 #define FB_AMP_FACTOR     3
 #define FB_AMP_BASE       1200
 /* Flows move to the protected list at most this often (a burst of

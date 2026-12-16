@@ -529,6 +529,11 @@ int main(void) {
             (cfg->fallback_idle = parse_limit(v, 1, FB_IDLE_LIMIT)) < 0)
             fatal("AWG_FALLBACK_IDLE: must be a number of seconds from 1 to 86400");
     }
+    /* The target is the next hub of a chain, not a site: its answers go back as
+     * they are, and the last stage holds the limit. Read without a target too,
+     * so that proxy_init can say it is ignored. */
+    if ((v = getenv("AWG_FALLBACK_HUB")) && v[0])
+        cfg->fallback_hub = parse_bool_str(v);
 
     /* Compute derived fields; also mirrors the flat fields into profiles[0] */
     load_cps_stage(0, &cfg->profiles[0]);
