@@ -2038,6 +2038,8 @@ int proxy_init(proxy_t *p, awg_config_t *cfg,
             log_info("AWG_FALLBACK ignored: only AWG_MODE=server has strangers to serve");
         else if (fb_init(p) < 0)
             return -1;
+    } else if (cfg->fallback_hub) {
+        log_info("AWG_FALLBACK_HUB ignored: AWG_FALLBACK is not set");
     }
 
     return 0;

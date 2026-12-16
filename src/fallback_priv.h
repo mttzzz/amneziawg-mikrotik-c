@@ -117,6 +117,7 @@ struct awg_fb {
     int loop_said;             /* the name came to point at this proxy, and that was told once */
     int bind_said;             /* a flow could not get its own loopback address, told once */
     int perip;                 /* the backend is on 127.0.0.0/8: each source reaches it from an address of its own */
+    int hub;                   /* the backend is the next hub of a chain: it holds the limit itself, nothing is held here */
     uint8_t bind_key[32];      /* which: a keyed hash of the source's IP */
     uint64_t be_try_ms;
 

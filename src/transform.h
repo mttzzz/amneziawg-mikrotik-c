@@ -213,6 +213,7 @@ typedef struct {
     const char *fallback;
     int fallback_max;          /* AWG_FALLBACK_MAX: foreign flows kept at once */
     int fallback_idle;         /* AWG_FALLBACK_IDLE: seconds of silence before a flow closes */
+    int fallback_hub;          /* AWG_FALLBACK_HUB: the target is the next hub of a chain, which holds the 3x limit itself */
 } awg_config_t;
 
 #define AWG_MODE_NORMAL  0

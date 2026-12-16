@@ -383,9 +383,12 @@ static void fb_say_target(const awg_fb_t *fb) {
         ", up to ", u32_to_str(mx, (unsigned)fb->max), " flows, closed after ",
         u32_to_str(id, (unsigned)(fb->idle_ms / 1000)), " s of silence" };
     log_infon(parts, 7);
+    if (fb->hub)
+        log_info("fallback: the target is a hub (AWG_FALLBACK_HUB): its answers go back as they are, "
+                 "the 3 times limit is held by the last stage");
     if (fb->perip)
         log_info("fallback: each source reaches it from a loopback address of its own");
-    else
+    else if (!fb->hub)
         log_info("fallback: it cannot tell the sources apart: its answers to a source are held "
                  "to 3 times what the source sent, until the source shows it hears them");
 }
@@ -432,6 +435,7 @@ int fb_init(proxy_t *p) {
     awg_fb_t *fb = (awg_fb_t *)calloc(1, sizeof(*fb));
     if (!fb) return -1;
     fb->p = p;
+    fb->hub = cfg->fallback_hub != 0;
     fb->epfd = fb->efd = -1;
     fb->max = cfg->fallback_max > 0 ? cfg->fallback_max : FB_DEFAULT_MAX;
     fb->idle_ms = (uint64_t)(cfg->fallback_idle > 0 ? cfg->fallback_idle : FB_DEFAULT_IDLE) * 1000u;
@@ -795,8 +799,12 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
             own_addr = 1;
         } else if (!fb->bind_said) {
             fb->bind_said = 1;
-            log_error2("fallback: cannot give a flow a loopback address of its own, "
-                       "its answers are held to 3 times what its source sent: ", strerror(errno));
+            if (fb->hub)
+                log_error2("fallback: cannot give a flow a loopback address of its own, "
+                           "the hub behind sees one address for every source: ", strerror(errno));
+            else
+                log_error2("fallback: cannot give a flow a loopback address of its own, "
+                           "its answers are held to 3 times what its source sent: ", strerror(errno));
         }
     }
     if (fd >= 0 && connect(fd, (struct sockaddr *)&fb->be, fb->be_len) < 0) {
@@ -819,7 +827,11 @@ static fb_flow_t *flow_open(awg_fb_t *fb, const cliaddr_t *src, uint32_t h,
     f->src = *src;
     f->fd = fd;
     f->state = FB_PROBATION;
-    f->cap = !own_addr;
+    /* Held to what a QUIC server would send an unverified address, unless the
+     * backend tells the sources apart (a loopback address of each own) or is the
+     * next hub of a chain: that one holds the limit for each flow itself, and
+     * what a client of it does is not QUIC and has no connection ID to show. */
+    f->cap = !own_addr && !fb->hub;
     f->hash = h;
     f->born_ms = f->last_ms = now;
     f->hnext = fb->buckets[h & (fb->nbuckets - 1)];
@@ -880,13 +892,23 @@ static void flow_handover(awg_fb_t *fb, const cliaddr_t *src, uint64_t now) {
  * next flight, one round trip later, and only what the server sent past the
  * limit before that waits for it.
  *
- * Anything else (the handshake and the traffic of an AmneziaWG client of the
- * next stage of a chain, say) has no connection ID: no long header with one has
- * gone to the source (a server that chooses an ID shorter than FB_SCID_MIN, or
- * none, stays here too). It is released when the source speaks again after an
- * answer, as always. That is the weak rule, and it is safe only where the
- * service cannot amplify: AWG_FALLBACK is a QUIC site or the next hub, not an
- * arbitrary UDP service such as a DNS resolver. */
+ * A source with no connection ID to show (no long header with one has gone to
+ * it: a server that chooses an ID shorter than FB_SCID_MIN, or none, or
+ * answers with something that is not QUIC) is released when it speaks again
+ * after an answer, as always. That is the weak rule, and it is safe only where
+ * the service cannot amplify: AWG_FALLBACK is a QUIC site or the next hub, not
+ * an arbitrary UDP service such as a DNS resolver.
+ *
+ * The next hub of a chain (AWG_FALLBACK_HUB) is held to nothing here. A client
+ * of that hub is a stranger to this one and its tunnel is a flow of this table:
+ * its decoys go through, the site behind the hub answers them with QUIC long
+ * headers, and the flow would learn a connection ID that an AmneziaWG client
+ * never names, so that everything its tunnel carries afterwards would sit under
+ * the limit for good (3 times what the client sent: for a download, a few per
+ * cent of it). The last stage, the hub that talks to the site, holds the limit
+ * for each flow, and a stranger has one flow in every stage, so what it holds
+ * is the limit for that stranger; the stages in front pass the answers back as
+ * they are. */
 
 static void flow_learn_scid(fb_flow_t *f, const uint8_t *scid, int slen) {
     if (slen < FB_SCID_MIN) return;
