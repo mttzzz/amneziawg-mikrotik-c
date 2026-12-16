@@ -4433,12 +4433,33 @@ static int init_idx_has(const proxy_t *p, uint32_t rcv) {
     return 0;
 }
 
-int response_answers_init(const proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n) {
+/* The response to the initiation came: its index is spent. The receiver index
+ * of a transport packet (and of a cookie reply) of the session that initiation
+ * made is the same number, and where the layout of the profile puts the bytes of
+ * a "response" over them (no header protection, trailers, S2 = S4 - 4 or
+ * S2 = S3 - 4) the index would name every packet of the session whose padding
+ * happened to look like a response's type: about |H2| / 2^32 of the client's
+ * whole downstream. Spent, it names nothing. Compare-and-swap: the s2c thread
+ * and the main thread (the old socket during a port rotation) can both get
+ * here, and c2s may be writing a newer index into the slot. */
+static int init_idx_take(proxy_t *p, uint32_t rcv) {
+    if (!rcv) return 0;
+    int taken = 0;
+    for (int i = 0; i < AWG_INIT_IDX_N; i++) {
+        uint32_t v = rcv;
+        if (atomic_compare_exchange_strong_explicit(&p->init_idx[i], &v, 0, memory_order_acq_rel,
+                                                    memory_order_acquire))
+            taken = 1;
+    }
+    return taken;
+}
+
+int response_answers_init(proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n) {
     if (n != WG_RESP_SIZE) return 0;
-    if (mac1_proved) return 1;
     uint32_t rcv;
     memcpy(&rcv, wg_resp + 8, 4);
-    return init_idx_has(p, rcv);
+    const int named = init_idx_take(p, rcv);
+    return mac1_proved || named;
 }
 
 int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,

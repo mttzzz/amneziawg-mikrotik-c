@@ -202,6 +202,7 @@ static void test_a_response_that_names_one_of_the_recent_initiations_answers(voi
     init_idx_note(p, 0x22220002u);                         /* WireGuard retried: the first one may still be answered */
     resp_with(resp, 0x77, 0x11110001u);
     ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 0);   /* answered once: the index is spent */
     resp_with(resp, 0x77, 0x22220002u);
     ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
     resp_with(resp, 0x77, 0x33330003u);                    /* nobody asked */
@@ -317,6 +318,162 @@ static void test_a_response_is_known_on_the_wire_by_the_initiation_it_names(void
     free(p);
 }
 
+/* ---- an index that answered is spent (C1) ---- */
+
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+/* A client profile with header protection off and trailers on, where the 4 bytes
+ * the "response" reading takes for its type (at s2) are the tail of the padding
+ * of what it looks at, and the 4 it takes for the receiver index (s2 + 8) are the
+ * receiver index of that packet: S2 = S4 - 4 for transport, S2 = S3 - 4 for a
+ * cookie reply. The receiver index of both is the client's own sender index, the
+ * one its initiation carried. */
+static void c1_client(awg_config_t *cfg, int s3, int s4) {
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode = AWG_MODE_NORMAL;
+    cfg->jc = 3; cfg->jmin = 50; cfg->jmax = 300;
+    cfg->s1 = 20; cfg->s2 = 24; cfg->s3 = s3; cfg->s4 = s4;
+    cfg->h1 = (hrange_t){1000000000u, 1500000000u};
+    cfg->h2 = (hrange_t){1600000000u, 2100000000u};
+    cfg->h3 = (hrange_t){2200000000u, 2700000000u};
+    cfg->h4 = (hrange_t){2800000000u, 4000000000u};
+    cfg->rt = 1;
+    for (int i = 0; i < 32; i++) cfg->client_pub[i] = (uint8_t)(i * 3 + 5);
+    config_compute(cfg);
+}
+
+/* A transport packet to the client as the hub puts it on the wire: the S4
+ * padding, then type, receiver index, counter, ciphertext. */
+static int transport_to_client(const awg_config_t *cfg, uint8_t *wire, uint32_t receiver, uint32_t pad_tail) {
+    const int n = cfg->s4 + 200;
+    memset(wire, 0x5A, (size_t)n);
+    put32(wire + cfg->s4 - 4, pad_tail);
+    put32(wire + cfg->s4, 3000000000u);                    /* in H4 */
+    put32(wire + cfg->s4 + 4, receiver);
+    return n;
+}
+
+/* A cookie reply (type, receiver index, nonce, cookie) behind its S3 padding, with
+ * a trailer that makes it longer than a response. */
+static int cookie_to_client(const awg_config_t *cfg, uint8_t *wire, uint32_t receiver, uint32_t pad_tail) {
+    const int n = cfg->s3 + WG_COOKIE_SIZE + 40;
+    memset(wire, 0x6B, (size_t)n);
+    put32(wire + cfg->s3 - 4, pad_tail);
+    put32(wire + cfg->s3, 2400000000u);                    /* in H3 */
+    put32(wire + cfg->s3 + 4, receiver);
+    return n;
+}
+
+/* The accepted response, as process_s2c_pkt_normal takes it: told by the index it
+ * names, handed to WireGuard as plain, and its index spent. */
+static int accept_response(proxy_t *p, awg_config_t *cfg, const uint8_t *wire, int n, int mac1_proved) {
+    uint8_t copy[2048];
+    awg_hp_ks_t ks = { .valid = 0 };
+    const awg_profile_t *pr = config_active_profile(cfg);
+    const int named = response_names_init(p, pr, wire, n, &ks);
+    memcpy(copy, wire, (size_t)n);
+    int out_len = 0;
+    uint8_t *res = transform_inbound_profile(copy, n, cfg, pr, &ks, mac1_proved || named, &out_len);
+    uint32_t type = 0;
+    if (res) memcpy(&type, res, 4);
+    if (!res || type != WG_HANDSHAKE_RESPONSE || out_len != WG_RESP_SIZE) return 0;
+    return response_answers_init(p, mac1_proved, res, out_len);
+}
+
+/* The review's case: until its response came, the index of the client's
+ * initiation names the packets of the session it makes, because the bytes of a
+ * response and of a transport packet overlap in this layout, and the share of
+ * the downstream whose padding looks like a type (|H2| / 2^32) would be taken
+ * for responses.
+ * The response spends the index; nothing of the session names it afterwards. */
+static void test_the_packets_of_a_session_are_not_responses_once_its_response_came(void) {
+    for (int proved = 0; proved < 2; proved++) {
+        static awg_config_t cfg;
+        c1_client(&cfg, 18, 28);                           /* S2 = 24 = S4 - 4 */
+        proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+        p->cfg = &cfg;
+        const awg_profile_t *pr = config_active_profile(&cfg);
+        const uint32_t X = 0x51515151u;
+        init_idx_note(p, X);
+        uint8_t t[2048], r[2048];
+        int tn = transport_to_client(&cfg, t, X, 1700000000u);   /* the padding's tail is a type in H2 */
+        awg_hp_ks_t ks = { .valid = 0 };
+        ASSERT_EQ(response_names_init(p, pr, t, tn, &ks), 1);    /* the layout does take it for one while X is open */
+
+        int rn = hub_response(&cfg, r, X, 7);
+        ASSERT_EQ(accept_response(p, &cfg, r, rn, proved), 1);
+        for (uint32_t pad = 1600000000u; pad < 2100000000u; pad += 25000000u) {   /* every tail in H2 */
+            tn = transport_to_client(&cfg, t, X, pad);
+            ks.valid = 0;
+            ASSERT_EQ(response_names_init(p, pr, t, tn, &ks), 0);
+        }
+        ks.valid = 0;
+        ASSERT_EQ(response_names_init(p, pr, r, rn, &ks), 0);    /* nor does a second copy of the response */
+
+        /* The next initiation opens its own index. */
+        const uint32_t Y = 0x52525252u;
+        init_idx_note(p, Y);
+        tn = transport_to_client(&cfg, t, Y, 1700000000u);
+        ks.valid = 0;
+        ASSERT_EQ(response_names_init(p, pr, t, tn, &ks), 1);
+        tn = transport_to_client(&cfg, t, X, 1700000000u);       /* and X, spent, is still spent */
+        ks.valid = 0;
+        ASSERT_EQ(response_names_init(p, pr, t, tn, &ks), 0);
+        free(p);
+    }
+}
+
+/* The same with a cookie reply of the session (S2 = S3 - 4). */
+static void test_a_cookie_reply_is_not_a_response_once_the_response_came(void) {
+    static awg_config_t cfg;
+    c1_client(&cfg, 28, 40);                               /* S2 = 24 = S3 - 4 */
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    p->cfg = &cfg;
+    const awg_profile_t *pr = config_active_profile(&cfg);
+    const uint32_t X = 0x61616161u;
+    init_idx_note(p, X);
+    uint8_t c[2048], r[2048];
+    int cn = cookie_to_client(&cfg, c, X, 1700000000u);
+    awg_hp_ks_t ks = { .valid = 0 };
+    ASSERT_EQ(response_names_init(p, pr, c, cn, &ks), 1);
+    int rn = hub_response(&cfg, r, X, 9);
+    ASSERT_EQ(accept_response(p, &cfg, r, rn, 0), 1);
+    ks.valid = 0;
+    ASSERT_EQ(response_names_init(p, pr, c, cn, &ks), 0);
+    free(p);
+}
+
+/* Spending is atomic and only of the index that answered: another initiation's
+ * index, and one written into the slot meanwhile, stay. */
+static void test_an_answer_spends_its_own_index_only(void) {
+    proxy_t *p = (proxy_t *)calloc(1, sizeof(proxy_t));
+    uint8_t resp[WG_RESP_SIZE];
+    init_idx_note(p, 0xAAAA0001u);
+    init_idx_note(p, 0xAAAA0002u);
+    init_idx_note(p, 0xAAAA0003u);
+    resp_with(resp, 1, 0xAAAA0002u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    resp_with(resp, 1, 0xAAAA0001u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    resp_with(resp, 1, 0xAAAA0003u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    init_idx_note(p, 0xAAAA0004u);                         /* the slots of the answered ones are free again */
+    init_idx_note(p, 0xAAAA0005u);
+    resp_with(resp, 1, 0xAAAA0004u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    resp_with(resp, 1, 0xAAAA0005u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 0);
+
+    /* The same index seen twice (a retransmitted copy of the initiation) is spent from both slots at once. */
+    init_idx_note(p, 0xBBBB0001u);
+    init_idx_note(p, 0xBBBB0001u);
+    resp_with(resp, 1, 0xBBBB0001u);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 1);
+    ASSERT_EQ(response_answers_init(p, 0, resp, WG_RESP_SIZE), 0);
+    free(p);
+}
+
 int main(void) {
     printf("=== silence watchdog tests ===\n");
     RUN_TEST(an_established_tunnel_is_left_alone);
@@ -332,5 +489,8 @@ int main(void) {
     RUN_TEST(the_last_initiations_are_remembered);
     RUN_TEST(what_a_site_says_names_no_initiation);
     RUN_TEST(a_response_is_known_on_the_wire_by_the_initiation_it_names);
+    RUN_TEST(the_packets_of_a_session_are_not_responses_once_its_response_came);
+    RUN_TEST(a_cookie_reply_is_not_a_response_once_the_response_came);
+    RUN_TEST(an_answer_spends_its_own_index_only);
     TEST_MAIN_END();
 }

@@ -492,7 +492,9 @@ typedef struct {
 
     /* Normal mode: the sender indexes of the client's last handshake
      * initiations. The c2s thread reads them in the clear, as the local
-     * WireGuard wrote them, and is the only writer; the s2c thread reads. */
+     * WireGuard wrote them, and is the only one to add; the s2c thread (and the
+     * main thread, for the old socket of a port rotation) read, and spend one
+     * with compare-and-swap when its response is accepted. */
     _Atomic uint32_t init_idx[AWG_INIT_IDX_N];
     uint32_t init_idx_pos;
 } proxy_t;
@@ -799,14 +801,18 @@ void init_idx_note(proxy_t *p, uint32_t idx);
  * carry it (a chance of 2^-32 for each). mac1_proved is the other proof, the
  * response's MAC1 verified against AWG_CLIENT_PUB, which fails when the hub does
  * not rewrite that MAC1 for this client (its key is not in AWG_CLIENT_PUBS, or
- * the hub holds someone else's AWG_CLIENT_PUB and H2 is not 2): either counts. */
-int response_answers_init(const proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n);
+ * the hub holds someone else's AWG_CLIENT_PUB and H2 is not 2): either counts.
+ * An index that answered is spent (compare-and-swap to 0): the same number is
+ * the receiver index of the packets of the session it made, and must name nothing
+ * once its response has come. */
+int response_answers_init(proxy_t *p, int mac1_proved, const uint8_t *wg_resp, int n);
 
 /* The same proof for a datagram as it came off the wire (profile pr, header
  * protection still on, ks as for awg_response_proved): does it have the size and
  * type of a handshake response whose receiver index is one of those sender
  * indexes? The transform then takes it for a response before a cookie reply or
- * transport data it also looks like (resp_proved). Read-only. */
+ * transport data it also looks like (resp_proved). Read-only: the index is spent
+ * by response_answers_init() when the response is accepted. */
 int response_names_init(const proxy_t *p, const awg_profile_t *pr, const uint8_t *pkt, int n,
                         awg_hp_ks_t *ks);
 

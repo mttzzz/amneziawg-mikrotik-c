@@ -25,7 +25,7 @@
 | `AWG_RANDOM_TRAILERS` | No | `off` | v3.1: random trailer on handshakes (`on`/`off`). Must match the server |
 | `AWG_DISABLE_COOKIES` | No | `off` | v3.1: never send a cookie reply outbound (`on`/`off`) |
 | `AWG_MODE` | No | `normal` | Operating mode: `normal`, `reverse`, `server` |
-| `AWG_FALLBACK` | No | -- | `server` mode: `host:port` of a UDP service (an HTTP/3 site, say) that gets every datagram that is not AmneziaWG. Unset: such datagrams are dropped, as before |
+| `AWG_FALLBACK` | No | -- | `server` mode: `host:port` of a QUIC (HTTP/3) site, or of the next hub of a chain, that gets every datagram that is not AmneziaWG; not a UDP service of any other kind (DNS, say). Unset: such datagrams are dropped, as before |
 | `AWG_FALLBACK_MAX` | No | `256` | Sources the fallback serves at once, one UDP socket each (1..65535, and at most a quarter of the host's ephemeral UDP ports); past that the one quiet for longest is let go, a source not yet heard from twice before the others |
 | `AWG_FALLBACK_IDLE` | No | `60` | Seconds without a datagram either way before a fallback flow closes |
 | `AWG_FB_H1`--`AWG_FB_H4` | No | -- | Fallback chain stage 1: message types. Enables the chain |
@@ -234,7 +234,7 @@ AWG_MODE=server    # AmneziaWG server, 1:N
 
 In `reverse` and `server` modes, `AWG_REMOTE` points to the WireGuard server (not the AWG server), while `AWG_LISTEN` accepts AWG traffic from normal proxies. Obfuscation parameters (H1--H4, S1--S4, JC, etc.) must match the normal proxy on the other side.
 
-**`AWG_FALLBACK`**, **`AWG_FALLBACK_MAX`**, **`AWG_FALLBACK_IDLE`** -- `server` mode only: the listening port also answers whoever is not an AmneziaWG client. Their datagrams go to a real UDP service, most often a website with HTTP/3 on the same UDP 443, and what that service answers goes back to them from the same port. To a browser, a scanner or a DPI box the port is that site; only authenticated AmneziaWG traffic reaches WireGuard.
+**`AWG_FALLBACK`**, **`AWG_FALLBACK_MAX`**, **`AWG_FALLBACK_IDLE`** -- `server` mode only: the listening port also answers whoever is not an AmneziaWG client. Their datagrams go to a real service, a website with HTTP/3 on the same UDP 443 or the next hub of a chain, and what it answers goes back to them from the same port. It must be a QUIC site or an AmneziaWG hub, **not an arbitrary UDP service such as a DNS resolver**: the limits the proxy puts on a site that is not on loopback (3 times what a source sent) are QUIC's own rule, and a service that answers a small datagram with a large one, and does not need a handshake to do it, would be a reflector for spoofed sources. To a browser, a scanner or a DPI box the port is that site; only authenticated AmneziaWG traffic reaches WireGuard.
 
 `AWG_FALLBACK` is where those datagrams go, `host:port`; an IP address is best, a name is resolved once, at start. Unset, nothing changes: what is not AmneziaWG is dropped, as before. In any other mode the variable is ignored with a log line.
 
