@@ -872,12 +872,21 @@ static void flow_handover(awg_fb_t *fb, const cliaddr_t *src, uint64_t now) {
  * blind spoofer can know it. It lifts the limit for the whole flow. Sending
  * again is no proof: a spoofer does that blind.
  *
- * Anything that is not such a long header (the handshake and the traffic of an
- * AmneziaWG client of the next stage of a chain, say) has no connection ID. It
- * is released when the source speaks again after an answer, as always; QUIC
- * long headers, which a QUIC server's whole first flight is made of and which a
- * token can make it send many times over, stay under the limit until the
- * connection ID has come back. */
+ * Once such a long header has gone to the source (its ID is learned), the whole
+ * flow is a QUIC connection's and everything stays under the limit until the
+ * ID has come back, short headers too: a server that takes 0-RTT sends its
+ * answer in 1-RTT packets before it has heard a word from the client, and a
+ * token can make it do that for a spoofed address. A client names the ID in its
+ * next flight, one round trip later, and only what the server sent past the
+ * limit before that waits for it.
+ *
+ * Anything else (the handshake and the traffic of an AmneziaWG client of the
+ * next stage of a chain, say) has no connection ID: no long header with one has
+ * gone to the source (a server that chooses an ID shorter than FB_SCID_MIN, or
+ * none, stays here too). It is released when the source speaks again after an
+ * answer, as always. That is the weak rule, and it is safe only where the
+ * service cannot amplify: AWG_FALLBACK is a QUIC site or the next hub, not an
+ * arbitrary UDP service such as a DNS resolver. */
 
 static void flow_learn_scid(fb_flow_t *f, const uint8_t *scid, int slen) {
     if (slen < FB_SCID_MIN) return;
@@ -1002,7 +1011,8 @@ static void fb_flow_read(awg_fb_t *fb, uint32_t idx, uint64_t now) {
                 int dl, sl;
                 const int quic = quic_long_ids(fb->rbuf[i], (int)m->msg_len, &dc, &dl, &sc, &sl);
                 const uint64_t base = f->to_bytes > FB_AMP_BASE ? f->to_bytes : FB_AMP_BASE;
-                if ((quic || !f->spoke) && f->sent_back + m->msg_len > (uint64_t)FB_AMP_FACTOR * base) {
+                if ((quic || f->scid_n || !f->spoke) &&
+                    f->sent_back + m->msg_len > (uint64_t)FB_AMP_FACTOR * base) {
                     fb->st.capped++;
                     fb->st.dropped++;
                     continue;

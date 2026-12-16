@@ -1403,10 +1403,11 @@ static void test_sending_twice_is_no_proof_for_quic(void) {
     fb_stats(c.r.p, &st);
     ASSERT_EQ(st.capped, 6u);
 
-    /* What is not a QUIC long header is released by speaking again, as ever. */
+    /* Nor is what is not a long header: once the site's ID went to the source, speaking again (blind) releases
+     * nothing, and the allowance is spent (see the tests below for the part of it left, and for flows with no ID). */
     uint8_t other[1000];
     memset(other, 0x33, sizeof(other));
-    ASSERT_EQ(conv_answers(&c, other, 1000, 5), 5);
+    ASSERT_EQ(conv_answers(&c, other, 1000, 5), 0);
     conv_stop(&c);
 }
 
@@ -1475,15 +1476,16 @@ static void test_only_ids_that_reached_the_source_are_learned(void) {
 }
 
 /* A source that has spoken again is released for what is not QUIC, and only
- * for that: a QUIC server's long headers stay held until its ID comes back. */
+ * for that: a QUIC server's long headers stay held until its ID comes back, and
+ * once one went to the source everything after it does, short headers too. */
 static void test_speaking_again_does_not_release_quic_long_headers(void) {
     rig_t r;
     if (rig_start6(&r, 8, 600) != 0) {
         rig_abort(&r);
         return;
     }
-    int s = udp_bound();
-    cliaddr_t src = addr_of(s);
+    int s = udp_bound(), s2 = udp_bound();
+    cliaddr_t src = addr_of(s), src2 = addr_of(s2);
     uint8_t hundred[100], buf[2048], long_hdr[1000], plain[1000];
     memset(hundred, 'q', sizeof(hundred));
     relay_n(&r, &src, hundred, 100);                       /* a small first datagram: no QUIC Initial */
@@ -1509,9 +1511,90 @@ static void test_speaking_again_does_not_release_quic_long_headers(void) {
     usleep(5000);
     fb_step(r.p, 200);
     while (recv(s, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    ASSERT_EQ(got, 0);                                     /* a long header went there: it is a QUIC flow, still held */
+
+    /* Another source, to which no QUIC long header ever went: speaking again releases what it is sent. */
+    relay_n(&r, &src2, hundred, 100);
+    struct sockaddr_storage from2;
+    socklen_t fl2 = sizeof(from2);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from2, &fl2), 100);
+    sendto(r.backend_fd, "ten bytes!", 10, 0, (struct sockaddr *)&from2, fl2);
+    usleep(5000);
+    fb_step(r.p, 200);
+    ASSERT_EQ(recv(s2, buf, sizeof(buf), 0), 10);
+    relay_n(&r, &src2, hundred, 100);
+    ASSERT_EQ(recvfrom(r.backend_fd, buf, sizeof(buf), 0, (struct sockaddr *)&from2, &fl2), 100);
+    got = 0;
+    for (int i = 0; i < 6; i++) sendto(r.backend_fd, plain, sizeof(plain), 0, (struct sockaddr *)&from2, fl2);
+    usleep(5000);
+    fb_step(r.p, 200);
+    while (recv(s2, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
     ASSERT_EQ(got, 6);                                     /* what is not QUIC goes on */
+    got = 0;
+    for (int i = 0; i < 3; i++) sendto(r.backend_fd, long_hdr, sizeof(long_hdr), 0, (struct sockaddr *)&from2, fl2);
+    usleep(5000);
+    fb_step(r.p, 200);
+    while (recv(s2, buf, sizeof(buf), MSG_DONTWAIT) > 0) got++;
+    ASSERT_EQ(got, 0);                                     /* a long header is held even as the first one: the allowance is spent */
     close(s);
+    close(s2);
     rig_stop(&r);
+}
+
+/* A server that takes 0-RTT answers in 1-RTT packets, short headers, before it
+ * has heard a word from the client; with a token from some other source it
+ * does so for a spoofed address too, and the spoofer's second datagram, sent
+ * blind, is all it takes to release them. Once the site's long header (and its
+ * connection ID) went to the source, the short headers stay under the limit
+ * until the ID comes back: from a real client in its next flight. */
+static void test_short_headers_stay_held_after_a_long_one_until_the_connection_id_comes_back(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t flight[1200], blind[1200], ack[1200], sh[1000];
+    quic_pkt(flight, 1200, 0xC0, 1, CID_C2, 4, CID_S, 4);
+    ASSERT_EQ(conv_answers(&c, flight, 1200, 3), 3);       /* 3600 for the 1200 it sent; the ID is learned */
+    const fb_flow_t *f = find_flow(&c.r, &c.src);
+    ASSERT(f != NULL);
+    ASSERT_EQ(f->scid_n, 1);
+    quic_pkt(blind, 1200, 0xC0, 1, CID_C, 8, CID_C2, 4);   /* a second datagram, blind: it names no ID of the site */
+    conv_says(&c, blind, 1200);
+    ASSERT_EQ(f->spoke, 1);
+    ASSERT_EQ(f->quic_ok, 0);
+    memset(sh, 0x77, sizeof(sh));
+    sh[0] = 0x43;                                          /* a short header: fixed bit, then the destination ID */
+    memcpy(sh + 1, CID_C2, 4);
+    /* 2400 sent, 7200 allowed, 3600 used: three of the five fit, and not one more for the second datagram. */
+    ASSERT_EQ(conv_answers(&c, sh, sizeof(sh), 5), 3);
+    fb_stats_t st;
+    fb_stats(c.r.p, &st);
+    ASSERT_EQ(st.capped, 2u);
+
+    quic_pkt(ack, 1200, 0xC0, 1, CID_S, 4, CID_C2, 4);     /* a real client: the next flight names the ID it was given */
+    conv_says(&c, ack, 1200);
+    ASSERT_EQ(f->quic_ok, 1);
+    ASSERT_EQ(conv_answers(&c, sh, sizeof(sh), 5), 5);     /* nothing is held back any more */
+    conv_stop(&c);
+}
+
+/* What is not a QUIC flow keeps the rule it had: no connection ID was ever given,
+ * so the answers are released when the source speaks again, a short-header look
+ * included (the traffic of the next stage of a chain starts with any byte). */
+static void test_a_flow_with_no_connection_id_is_released_by_speaking_again(void) {
+    conv_t c;
+    int rc = conv_start(&c);
+    if (rc == -1) return;
+    ASSERT_EQ(rc, 0);
+    uint8_t other[1000], again[1200];
+    memset(other, 0x44, sizeof(other));
+    other[0] = 0x43;
+    ASSERT_EQ(conv_answers(&c, other, sizeof(other), 5), 3);   /* the first: 3600 allowed, three fit */
+    quic_pkt(again, 1200, 0xC0, 1, CID_C, 8, CID_C2, 4);
+    conv_says(&c, again, 1200);
+    ASSERT_EQ(find_flow(&c.r, &c.src)->scid_n, 0);
+    ASSERT_EQ(conv_answers(&c, other, sizeof(other), 5), 5);
+    conv_stop(&c);
 }
 
 /* A client of the next stage that sends no decoys: its first datagram is an
@@ -1918,6 +2001,8 @@ int main(void) {
     RUN_TEST(what_a_spoofer_could_know_is_not_taken_for_a_connection_id);
     RUN_TEST(only_ids_that_reached_the_source_are_learned);
     RUN_TEST(speaking_again_does_not_release_quic_long_headers);
+    RUN_TEST(short_headers_stay_held_after_a_long_one_until_the_connection_id_comes_back);
+    RUN_TEST(a_flow_with_no_connection_id_is_released_by_speaking_again);
     RUN_TEST(a_response_bigger_than_three_times_the_initiation_gets_through);
     RUN_TEST(a_copy_of_an_initiation_is_the_clients_own_replay_until_wireguard_answers);
     RUN_TEST(the_clients_replay_window_is_short);
